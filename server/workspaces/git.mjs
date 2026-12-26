@@ -12,15 +12,21 @@
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+// The namespace: a test that stands in for `execFile` alone still loads this file, with no `spawn`.
+import * as childProcess from 'node:child_process'
 import { promisify } from 'node:util'
 import { readSettings } from '../config.mjs'
 
-const execFileAsync = promisify(execFile)
+const execFileAsync = promisify(childProcess.execFile)
 
 export const MIRRORS_DIR = process.env.OUTPOST_MIRRORS || path.join(os.homedir(), '.outpost', 'repos')
 
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
+/**
+ * No replacements and no grafts: a session can write `refs/replace/` and `info/grafts` in its
+ * mirror, and git then reads one commit as another while a push sends the real one, so the push
+ * gate would pass what it never saw.
+ */
+const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' }
 
 /**
  * Settings no git run here ever takes from a repository. A chat's container can write its
@@ -53,7 +59,71 @@ export async function git(args, { cwd, timeout = 60000, env = {}, input = null }
     return stdout
   } catch (err) {
     const tail = String(err?.stderr || err?.message || err).trim().split('\n').filter(Boolean).slice(-1)[0]
-    throw new Error(`git ${args[0]}: ${tail || 'failed'}`)
+    // Some answers are an exit code and what was printed beside it (stack.mjs).
+    throw Object.assign(new Error(`git ${args[0]}: ${tail || 'failed'}`), { code: err?.code, stdout: err?.stdout })
+  }
+}
+
+/** A blob over this is left to `git()`, which has the same limit and says so. */
+const BLOB_MAX = 8 * 1024 * 1024
+
+/**
+ * Many blobs of `dir` through one `git cat-file --batch`, run as `git()` runs git, for a reader
+ * that asks a file at a time (standard.mjs): a `git show` each was most of what a check started.
+ * `read(oid)` answers the blob's text, or null for whatever it cannot give (a missing object, one
+ * too big, a git that did not start or has ended), which the caller then asks `git()` for, to
+ * have its answer or its refusal. `close()` ends it.
+ */
+export async function blobBatch(dir, { timeout = 60000 } = {}) {
+  let child
+  let chunks
+  try {
+    const env = { ...ENV, ...(await gitDirsFor(dir)) }
+    child = childProcess.spawn('git', [...PINNED, '-C', dir, 'cat-file', '--batch'], { env, timeout, stdio: ['pipe', 'pipe', 'ignore'] })
+    // Its end is seen on stdout; neither a failed start nor a broken pipe is a crash.
+    child.on('error', () => {})
+    child.stdin.on('error', () => {})
+    chunks = child.stdout[Symbol.asyncIterator]()
+  } catch {
+    return { read: async () => null, close: () => {} }
+  }
+  let buf = Buffer.alloc(0)
+  /** Read on until `buf` holds what `enough` asks of it. */
+  const fill = async (enough) => {
+    const parts = [buf]
+    for (let last = buf, length = buf.length; !enough(last, length); ) {
+      const { value, done } = await chunks.next()
+      if (done) throw new Error('git cat-file ended')
+      parts.push((last = value))
+      length += value.length
+    }
+    buf = Buffer.concat(parts)
+  }
+  const one = async (oid) => {
+    child.stdin.write(`${oid}\n`)
+    await fill((last) => last.includes(10))
+    const eol = buf.indexOf(10)
+    const [, type, size] = buf.toString('utf8', 0, eol).split(' ')
+    if (type === 'missing') {
+      buf = buf.subarray(eol + 1)
+      return null
+    }
+    if (type !== 'blob' || Number(size) > BLOB_MAX) {
+      child.kill()
+      return null
+    }
+    // The content, and the newline git puts after it.
+    const end = eol + 1 + Number(size)
+    await fill((_, length) => length > end)
+    const text = buf.toString('utf8', eol + 1, end)
+    buf = buf.subarray(end + 1)
+    return text
+  }
+  // One at a time: the answers come in the order asked.
+  let turn = Promise.resolve()
+  return {
+    read: (oid) => (turn = turn.then(() => one(oid)).catch(() => null)),
+    close: () => child.stdin.end(),
   }
 }
 
@@ -108,6 +178,13 @@ const exists = (p) =>
     () => false
   )
 
+/** True only when `p` is known not to be there; any other failure to look is not that (`sweepMirror`). */
+const gone = (p) =>
+  fsp.stat(p).then(
+    () => false,
+    (err) => err?.code === 'ENOENT'
+  )
+
 /**
  * The mirror for a repo, cloned if it is not there yet, fetched either way.
  *
@@ -132,6 +209,27 @@ export async function ensureMirror(repo, log = () => {}, remote = {}) {
   log(`Fetching ${repo.name}`)
   await git(['fetch', '--quiet', '--prune', ...fromRemote(url, '*')], { cwd: dir, timeout: 5 * 60 * 1000, env })
   return dir
+}
+
+/** Repo id → `{ at, done }`: the last fetch the hourly jobs made of its mirror, or are making. */
+const jobFetches = new Map()
+export const jobFetchedAt = (id) => jobFetches.get(id)?.at || 0
+export const markJobFetch = (id, at = Date.now()) => jobFetches.set(id, { at, done: Promise.resolve() })
+/** The next hourly job fetches it, however lately it was: its address changed. */
+export const forgetJobFetch = (id) => jobFetches.delete(id)
+
+/**
+ * Fetch for an hourly job (walks.mjs, levels.mjs): one fetch a mirror every `everyMs` between
+ * them, the one that comes second waiting on the first's and failing as it did.
+ */
+export function jobFetch(id, now, everyMs, fetch) {
+  let kept = jobFetches.get(id)
+  if (!kept || now - kept.at >= everyMs) {
+    kept = { at: now, done: fetch() }
+    kept.done.catch(() => {})
+    jobFetches.set(id, kept)
+  }
+  return kept.done
 }
 
 /**
@@ -222,11 +320,12 @@ export async function branchExists(mirror, ref) {
  * `git worktree prune` run there sees every other chat's checkout as gone and drops its entry:
  * one in a chat on 2026-10-18 cut 25 checkouts off the mirror, and `worktree add`
  * then handed three of the freed names to new chats. A prune, and `gc`'s, skip a locked entry.
+ * `commit` is one to be on instead of the latest: a walk test's (routines.md).
  */
-export async function addDetachedWorktree(mirror, dir, base, log = () => {}) {
-  log(`Checking out origin/${base} (no branch until work starts)`)
+export async function addDetachedWorktree(mirror, dir, base, log = () => {}, commit = '') {
+  log(`Checking out ${commit || `origin/${base}`} (no branch until work starts)`)
   await fsp.mkdir(path.dirname(dir), { recursive: true })
-  await git(['worktree', 'add', '--quiet', '--lock', '--reason', LOCK_REASON, '--detach', dir, `origin/${base}`], { cwd: mirror, timeout: 5 * 60 * 1000 })
+  await git(['worktree', 'add', '--quiet', '--lock', '--reason', LOCK_REASON, '--detach', dir, commit || `origin/${base}`], { cwd: mirror, timeout: 5 * 60 * 1000 })
 }
 
 /** Shown beside the entry by `git worktree list`, which is where a session pruning would look. */
@@ -272,7 +371,9 @@ export async function sweepMirror(mirror, { root, keep }) {
     const rel = roots.map((r) => path.relative(r, entry.path)).find((p) => p && !p.startsWith('..') && !path.isAbsolute(p))
     if (!rel) continue
     try {
-      if (await exists(entry.path)) {
+      // Gone only when the look says "no such file": a folder that could not be looked at
+      // (a parent made unreadable, a store not mounted yet) is still somebody's checkout.
+      if (!(await gone(entry.path))) {
         if (entry.locked) continue
         await git(['worktree', 'lock', '--reason', LOCK_REASON, entry.path], { cwd: mirror })
         locked.push(entry.path)
@@ -306,12 +407,36 @@ export async function startWorkBranch(dir, base, branch, { clean }) {
   await git(['switch', '--quiet', '--no-track', '-c', branch], { cwd: dir })
 }
 
+/**
+ * Put a checkout on a branch the remote has already, at the remote's commit: work taken up where
+ * another chat left it. Refused where this mirror's own copy of the branch has commits the remote
+ * does not, since moving it would drop them; git refuses one another checkout is on.
+ */
+export async function resumeBranch(dir, branch) {
+  const [ours, theirs] = [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]
+  if (!(await branchExists(dir, theirs))) throw new Error(`${branch} is not on the remote any more`)
+  if ((await branchExists(dir, ours)) && Number((await git(['rev-list', '--count', `${theirs}..${ours}`], { cwd: dir })).trim())) throw new Error(`${branch} has commits here that were never pushed`)
+  await git(['switch', '--quiet', '--no-track', '-C', branch, theirs], { cwd: dir })
+}
+
+/**
+ * Where the mirror keeps the tip of a branch that was deleted on the remote with its work on main.
+ * A squash leaves no commit of it on main, so without this a checkout still on it would read as
+ * holding unpushed work.
+ */
+const LANDED = 'refs/outpost/landed'
+
 /** A branch name nobody has used in this mirror yet: the wanted one, else a numbered one. */
 export async function freeBranchName(mirror, wanted) {
-  if (!(await branchExists(mirror, `refs/heads/${wanted}`)) && !(await branchExists(mirror, `refs/remotes/origin/${wanted}`))) return wanted
+  // A landed one counts as used: its pull requests stay on GitHub under its name.
+  const used = async (name) => {
+    for (const ref of [`refs/heads/${name}`, `refs/remotes/origin/${name}`, `${LANDED}/${name}`]) if (await branchExists(mirror, ref)) return true
+    return false
+  }
+  if (!(await used(wanted))) return wanted
   for (let i = 2; i < 100; i++) {
     const name = `${wanted}-${i}`
-    if (!(await branchExists(mirror, `refs/heads/${name}`)) && !(await branchExists(mirror, `refs/remotes/origin/${name}`))) return name
+    if (!(await used(name))) return name
   }
   throw new Error(`Every name near ${wanted} is taken`)
 }
@@ -363,7 +488,7 @@ export async function worktreeStatus(dir, base, branch, { strict = false } = {})
     // a count git failed to give: only the first is an answer.
     const remote = branch ? await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`], { cwd: dir }).then(() => true, () => false) : false
     out.remoteBranch = remote
-    out.pushed = remote ? Number((await git(['rev-list', '--count', `origin/${branch}..HEAD`], { cwd: dir })).trim()) === 0 : out.ahead === 0
+    out.pushed = remote ? Number((await git(['rev-list', '--count', `origin/${branch}..HEAD`], { cwd: dir })).trim()) === 0 : out.ahead === 0 || (await wentIn(dir, branch))
     return out
   }
   try {
@@ -372,11 +497,101 @@ export async function worktreeStatus(dir, base, branch, { strict = false } = {})
     const unpushed = await git(['rev-list', '--count', `origin/${branch}..HEAD`], { cwd: dir })
     out.pushed = Number(unpushed.trim()) === 0
   } catch {
-    // No remote branch yet: pushed only if there is nothing to push at all.
+    // No remote branch: pushed only if there is nothing to push at all, or it landed and was deleted.
     out.remoteBranch = false
-    out.pushed = out.ahead === 0
+    out.pushed = out.ahead === 0 || (await wentIn(dir, branch))
   }
   return out
+}
+
+/** Whether HEAD has nothing past what `branch` held when it was deleted as landed. */
+const wentIn = async (dir, branch) =>
+  Boolean(branch) &&
+  git(['rev-list', '--count', `${LANDED}/${branch}..HEAD`], { cwd: dir }).then(
+    (n) => Number(n.trim()) === 0,
+    () => false
+  )
+
+/**
+ * Whether the squash of `head` is on `onto`, and still there: `head` is a merge with the same files,
+ * as squashed work is once main is merged back into it; or merging `head` changes nothing now, and one of the commits there is what merging it onto that commit's
+ * parent gives. The second half is what a merge alone cannot see: a commit that takes back part of
+ * work already squashed in merges to nothing, and is on no branch but this one.
+ */
+async function squashedOn(dir, onto, head) {
+  const rev = async (ref) => (await git(['rev-parse', '--verify', ref], { cwd: dir })).trim()
+  const files = await rev(`${onto}^{tree}`)
+  // Only a merge: commits that undo each other leave the same files too, and are on no other branch.
+  const merge = await git(['rev-parse', '--verify', '--quiet', `${head}^2`], { cwd: dir }).then(() => true, () => false)
+  if (merge && files === (await rev(`${head}^{tree}`))) return true
+  // Exit 1 is a conflict, or two with no history in common; 129 a git before 2.38, which cannot say.
+  const none = (err) => {
+    if (err.code === 1 || err.code === 129) return ''
+    throw err
+  }
+  const merged = (into) => git(['merge-tree', '--write-tree', '--no-messages', into, head], { cwd: dir }).then((out) => out.split('\n')[0], none)
+  const fork = await git(['merge-base', onto, head], { cwd: dir }).then((out) => out.trim(), none)
+  if (!fork || (await merged(onto)) !== files) return false
+  const own = (await git(['diff', '--name-only', '-z', '--no-renames', fork, head], { cwd: dir })).split('\0').filter(Boolean)
+  if (!own.length) return false
+  const tries = await git(['rev-list', '--first-parent', '--min-parents=1', '--max-parents=1', '--max-count=50', onto, '--', ...own], { cwd: dir, env: { GIT_LITERAL_PATHSPECS: '1' } })
+  for (const commit of tries.split('\n').filter(Boolean)) if ((await rev(`${commit}^{tree}`)) === (await merged(`${commit}^`))) return true
+  return false
+}
+
+/**
+ * Whether `onto` has all of `head`: in its history; or each commit as the same change under another
+ * id, as after a rebase, never so with a merge among them, which `git cherry` leaves out without a word
+ * and which can hold a conflict's resolution; or all of them as one, as after a squash (`squashedOn`).
+ */
+export async function branchHas(dir, onto, head) {
+  const count = async (...more) => Number((await git(['rev-list', '--count', ...more, `${onto}..${head}`], { cwd: dir })).trim())
+  if ((await count()) === 0) return true
+  if ((await count('--merges')) === 0) {
+    const marks = (await git(['cherry', onto, head], { cwd: dir })).split('\n').filter(Boolean)
+    if (marks.every((l) => l.startsWith('-'))) return true
+  }
+  return squashedOn(dir, onto, head)
+}
+
+/**
+ * Whether the remote has everything committed in a checkout, wherever it has it: asked where
+ * `worktreeStatus` says not pushed, which looks at the checkout's own branch and base alone. A
+ * review of a stacked pull request has the branch below as its base, and that stays behind when the
+ * stack lands, so every such review read as unpushed work and became a chat (2026-12-25).
+ *
+ * True when HEAD is `given`, the commit off the remote this checkout was made at; when a branch of
+ * the remote reaches it, or one since deleted as landed did; or when one of `bases` has all of it
+ * (`branchHas`). Throws when git gives no answer.
+ */
+export async function remoteHasWork(dir, { given = '', bases = [] } = {}) {
+  const head = (await git(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: dir })).trim()
+  if (given && head === given) return true
+  if (Number((await git(['rev-list', '--count', head, '--not', '--remotes=origin', `--glob=${LANDED}`], { cwd: dir })).trim()) === 0) return true
+  for (const base of new Set(bases.filter(Boolean))) {
+    const ref = `refs/remotes/origin/${base}`
+    const known = await git(['rev-parse', '--verify', '--quiet', ref], { cwd: dir }).then(() => true, () => false)
+    if (known && (await branchHas(dir, ref, head))) return true
+  }
+  return false
+}
+
+/**
+ * What of `branch` a checkout holds that the remote does not, in words, or '': commits on no branch
+ * of the remote, and uncommitted changes while it, or no branch, is checked out. Throws when git gives no answer.
+ */
+export async function unpushedOn(dir, branch) {
+  const on = (await git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dir })).trim()
+  if ((on === branch || on === 'HEAD') && (await git(['status', '--porcelain', '--untracked-files=normal'], { cwd: dir })).trim()) return 'uncommitted changes'
+  const has = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: dir }).then(
+    () => true,
+    (err) => {
+      if (err.code === 1) return false
+      throw err
+    }
+  )
+  if (!has) return ''
+  return Number((await git(['rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes=origin'], { cwd: dir })).trim()) ? 'commits that are not pushed' : ''
 }
 
 /**
@@ -432,11 +647,12 @@ export async function heldWork(dir, base, { limit = 8 } = {}) {
 /**
  * Push the checkout's branch to its own name on the remote. `remote` is `{ url, env }` from
  * `remoteFor`; with no `url`, `origin`, and the upstream is set as it goes — an address is not
- * a remote git can track, so the remote-tracking ref is fetched into place instead.
+ * a remote git can track, so the remote-tracking ref is fetched into place instead. `commit`
+ * is what to push when it was judged first: the session can commit on top of it meanwhile.
  */
-export async function pushBranch(dir, branch, remote = {}) {
+export async function pushBranch(dir, branch, remote = {}, commit = 'HEAD') {
   const { url = '', env = {} } = remote
-  await git(['push', '--quiet', ...(url ? [url] : ['-u', 'origin']), `HEAD:refs/heads/${branch}`], { cwd: dir, timeout: 5 * 60 * 1000, env })
+  await git(['push', '--quiet', ...(url ? [url] : ['-u', 'origin']), `${commit}:refs/heads/${branch}`], { cwd: dir, timeout: 5 * 60 * 1000, env })
   await git(['fetch', '--quiet', ...fromRemote(url, branch)], { cwd: dir, timeout: 60000, env })
 }
 
@@ -690,16 +906,45 @@ export async function remoteHasTag(dir, tag, remote = {}) {
 }
 
 /** Whether the remote has a branch of that name right now — asked of the remote, not of what was last fetched. */
-export async function remoteHasBranch(dir, branch, remote = {}) {
+export const remoteHasBranch = async (dir, branch, remote = {}) => Boolean(await remoteTip(dir, branch, remote))
+
+/** The commit a branch is at on the remote, by the remote's own word, or '': a session can write this clone's refs. */
+export async function remoteTip(dir, branch, remote = {}) {
   const { url = '', env = {} } = remote
-  const out = await git(['ls-remote', '--heads', url || 'origin', `refs/heads/${branch}`], { cwd: dir, env })
-  return Boolean(out.trim())
+  const ref = `refs/heads/${branch}`
+  const out = await git(['ls-remote', '--heads', url || 'origin', ref], { cwd: dir, env })
+  // git matches the end of a ref, so `x/refs/heads/main` would answer for main.
+  return out.split('\n').map((l) => l.split('\t')).find(([, name]) => name === ref)?.[0] || ''
 }
 
-/** Fast-forward the base on the remote to this checkout's HEAD. Refused by git if it is not a fast-forward. */
-export async function pushToBase(dir, base, remote = {}) {
+/** Every branch the remote has now, as name → commit, by its own word. */
+export async function remoteHeads(dir, remote = {}) {
   const { url = '', env = {} } = remote
-  await git(['push', '--quiet', url || 'origin', `HEAD:refs/heads/${base}`], { cwd: dir, timeout: 5 * 60 * 1000, env })
+  const out = await git(['ls-remote', '--heads', url || 'origin'], { cwd: dir, env })
+  return new Map(out.split('\n').filter(Boolean).map((l) => l.split('\t')).map(([sha, ref]) => [ref.slice('refs/heads/'.length), sha]))
+}
+
+/** Keep `tip` as what `branch` held when it went in (`LANDED`), and forget the remote-tracking ref. */
+export async function markLanded(mirror, branch, tip) {
+  await git(['update-ref', `${LANDED}/${branch}`, tip], { cwd: mirror })
+  await git(['update-ref', '-d', `refs/remotes/origin/${branch}`], { cwd: mirror }).catch(() => {})
+}
+
+/**
+ * Delete `branch` on the remote, only while it is still at `tip`, the commit that was checked: git
+ * refuses one pushed to since, so nothing sent a moment ago is lost.
+ */
+export async function deleteRemoteBranch(mirror, branch, tip, remote = {}) {
+  const { url = '', env = {} } = remote
+  const ref = `refs/heads/${branch}`
+  await git(['push', '--quiet', `--force-with-lease=${ref}:${tip}`, url || 'origin', `:${ref}`], { cwd: mirror, timeout: 5 * 60 * 1000, env })
+  await markLanded(mirror, branch, tip)
+}
+
+/** Fast-forward the base on the remote to `commit`, this checkout's HEAD unless named. Refused by git if it is not a fast-forward. */
+export async function pushToBase(dir, base, remote = {}, commit = 'HEAD') {
+  const { url = '', env = {} } = remote
+  await git(['push', '--quiet', url || 'origin', `${commit}:refs/heads/${base}`], { cwd: dir, timeout: 5 * 60 * 1000, env })
   await git(['fetch', '--quiet', ...fromRemote(url, base)], { cwd: dir, timeout: 60000, env })
 }
 

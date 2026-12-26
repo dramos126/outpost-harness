@@ -18,8 +18,9 @@ import { spawn } from 'node:child_process'
 import { listRepos } from './catalogue.mjs'
 import { git, validBranchName } from './git.mjs'
 import { describeStep, normaliseSteps } from './push-steps.mjs'
-import { CLAUDE_BIN, claudeEnv } from '../claude-auth.mjs'
-import { githubRepoAccess, githubRepoOf, integrationsView, jenkinsJobParameters, jobAllowed, remoteFor } from '../integrations.mjs'
+import { CLAUDE_BIN, HOST_RUN, claudeEnv } from '../claude-auth.mjs'
+import { githubRepoAccess, githubRepoOf, integrationsView, jenkinsJobIndex, jenkinsJobParameters, jobAllowed, remoteFor } from '../integrations.mjs'
+import { pushRefusal } from '../jenkins-levels.ts'
 
 /** Reading one sentence takes seconds; a run still going after this is not going to answer. */
 const READ_TIMEOUT_MS = 90 * 1000
@@ -85,24 +86,21 @@ function runCli(args, input, env = {}) {
       if (out.trim()) resolve(out)
       else reject(new Error(err.trim().split('\n').slice(-1)[0] || `the CLI exited ${code}`))
     })
+    // A CLI that dies before it reads: `close` says why, and an unheard EPIPE would end the server.
+    child.stdin.on('error', () => {})
     child.stdin.end(input)
   })
 }
 
 /**
- * The first half: the sentence as steps. A one-off `claude -p` with no tools at all
- * (`--tools ""`, no MCP servers), no hooks or CLAUDE.md (`--safe-mode`) and nothing written
- * to disk (`--no-session-persistence`) — so it cannot change anything, is not a row in any
- * roster, and is never indexed. It costs a little of the plan's usage each press.
+ * The first half: the sentence as steps. A one-off `claude -p` with no tools at all, no MCP
+ * servers, no hooks, settings or CLAUDE.md and nothing written to disk (`HOST_RUN`) — so it
+ * cannot change anything, is not a row in any roster, and is never indexed. It costs a little of
+ * the plan's usage each press.
  */
 export async function readSentence(sentence) {
   const args = [
-    '-p',
-    '--safe-mode',
-    '--strict-mcp-config',
-    '--no-session-persistence',
-    '--permission-prompts',
-    'none',
+    ...HOST_RUN,
     '--model',
     'sonnet',
     '--output-format',
@@ -111,8 +109,6 @@ export async function readSentence(sentence) {
     JSON.stringify(SCHEMA),
     '--system-prompt',
     SYSTEM,
-    '--tools',
-    '',
   ]
   const out = await runCli(args, `The sentence: ${sentence}`, await claudeEnv())
   let answer
@@ -167,8 +163,10 @@ async function checkStep(step, repo, state, ctx) {
     if (!ctx.jenkins.has(step.job)) ctx.jenkins.set(step.job, checkJenkins(step))
     const there = await ctx.jenkins.get(step.job)
     if (!there.ok) return there
+    const refused = await pushRefusal(step.job).catch((err) => String(err?.message || err))
+    if (refused) return fail(refused)
     // And on this repo's list: a push starts only a job its repo names (integrations-ci.md).
-    if (repo && !jobAllowed(step.job, repo.jenkinsJobs)) return fail(`${step.job} is not one of ${repo.name}'s Jenkins jobs — tick it under Tools on the repo's page`)
+    if (repo && !jobAllowed(step.job, repo.jenkinsJobs, await jenkinsJobIndex().catch(() => null))) return fail(`${step.job} is not one of ${repo.name}'s Jenkins jobs — tick it under Tools on the repo's page`)
     return there
   }
 

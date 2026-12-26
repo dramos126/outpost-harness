@@ -22,6 +22,7 @@ import { promisify } from 'node:util'
 import { readSettings } from '../config.mjs'
 import { WORKSPACES_DIR, deleteWorkspace, markWorkspace, promoteRun, sweepWorktrees } from '../workspaces/index.mjs'
 import { MIRRORS_DIR } from '../workspaces/git.mjs'
+import { BASES, STORE_FILE, filesystemOf, sharedBytes, storeState } from '../workspaces/store.mjs'
 import { logRunEvent, routineIdsOnDisk } from './routines.mjs'
 
 const execFileAsync = promisify(execFile)
@@ -39,6 +40,17 @@ const DAY_MS = 24 * HOUR_MS
  */
 export const RUN_KEEP_MS = DAY_MS
 const QUIET_ENDINGS = new Set(['nothing', 'done'])
+/**
+ * An unpromoted run that ended so, a lane run however it ended, whose question is on its pull request
+ * and not in its chat (lane.md), or a walk's run: it is never a chat (routines.md, *The walk test*).
+ */
+const endedQuietly = (r) => Boolean(r && !r.promoted && (QUIET_ENDINGS.has(r.outcome) || ((r.lane || r.walkTest) && r.outcome)))
+/**
+ * A run that is a chat only because its delete was refused (`kept`), and that nobody has spoken in,
+ * pinned or restored: asked again at each pass, so it goes once its work is on the remote. A run
+ * promoted for its question has no `kept` until it is archived, which `since` says.
+ */
+const keptUnread = (ws, since, mine) => Boolean(ws.routine?.promoted && ws.kept && !since && !ws.spokenAt && !ws.pinned && !ws.restoredAt && !mine.some((t) => t.running))
 /**
  * The mirrors' worktree sweep (`sweepWorktrees`): on the first pass after a start, which also
  * locks every checkout made before checkouts were locked, then daily. A stale entry costs a
@@ -79,14 +91,53 @@ function logDecision(event, fields = {}) {
   writing = writing.then(() => fsp.mkdir(DATA_DIR, { recursive: true }).then(() => fsp.appendFile(LOG_FILE, line))).catch(() => {})
 }
 
-/** `du -sk` is the honest size of a tree with hard links and sparse files; a walk is not. */
+/**
+ * `du -sk` is the honest size of a tree with hard links and sparse files; a walk is not. It
+ * exits 1 when any folder in the tree cannot be read, and still prints the total of the rest:
+ * that total is taken. Read as 0, one folder a session made unreadable switched the budget off
+ * for every workspace.
+ */
 async function sizeOf(dir) {
+  const total = (out) => Number(String(out || '').trim().split('\n').pop()?.split(/\s+/)[0]) * 1024 || 0
   try {
     const { stdout } = await execFileAsync('du', ['-sk', dir], { timeout: 60000 })
-    return Number(stdout.split(/\s+/)[0]) * 1024 || 0
-  } catch {
-    return 0
+    return total(stdout)
+  } catch (err) {
+    return err?.code === 1 ? total(err.stdout) : 0
   }
+}
+
+/**
+ * What a workspace takes of its own. Where the workspaces folder clones (store.mjs), `du`
+ * counts every clone of a dataset's base at full size — four chats read as 37 GB that took 9 —
+ * so what its clones still share with the base is taken off.
+ */
+async function ownSize(dir, clone) {
+  const du = await sizeOf(dir)
+  return clone ? Math.max(0, du - (await sharedBytes(dir))) : du
+}
+
+/** The workspaces' folders: each one with a manifest; never `.bases` or a stray folder. */
+async function workspaceDirs() {
+  const out = []
+  for (const name of await fsp.readdir(WORKSPACES_DIR).catch(() => [])) {
+    if (name.startsWith('.')) continue
+    const dir = path.join(WORKSPACES_DIR, name)
+    if (await fsp.stat(path.join(dir, 'workspace.json')).catch(() => null)) out.push(dir)
+  }
+  return out
+}
+
+/**
+ * What the workspaces take, for the budget and the page. Where they clone, the sum of what each
+ * takes of its own, and the bases apart: a base is one shared copy the budget cannot free by
+ * deleting a chat, so counting it would delete chats for nothing.
+ */
+async function workspacesUsed(clone) {
+  if (!clone) return sizeOf(WORKSPACES_DIR)
+  let total = 0
+  for (const dir of await workspaceDirs()) total += await ownSize(dir, true)
+  return total
 }
 
 async function freeBytes(dir) {
@@ -107,13 +158,32 @@ async function freeBytes(dir) {
 export async function agingStatus({ measure = true } = {}) {
   const s = (await readSettings()).aging
   if (!measure) return { settings: s, lastTickAt: lastTick }
+  const store = await storeState(WORKSPACES_DIR)
+  const clone = store.ready && store.mode === 'clone'
   return {
     settings: s,
-    workspacesBytes: await sizeOf(WORKSPACES_DIR),
+    workspacesBytes: store.ready ? await workspacesUsed(clone) : 0,
     mirrorsBytes: await sizeOf(MIRRORS_DIR),
     freeBytes: await freeBytes(WORKSPACES_DIR),
+    store: await storeView(store, clone),
     lastTickAt: lastTick,
   }
+}
+
+/**
+ * The store, for Settings › Storage: whether chats' datasets are cloned or copied, the bases'
+ * size, and for a store the person made, its filesystem and the free space of the disk its
+ * image is on — a sparse image grows into that disk, and XFS stops with errors, not lost data,
+ * if the disk fills under it.
+ */
+async function storeView(store, clone) {
+  const view = { mode: store.mode, ready: store.ready, expected: store.expected, why: store.why }
+  if (clone) view.basesBytes = await sizeOf(path.join(WORKSPACES_DIR, BASES))
+  if (store.expected && store.ready) {
+    view.filesystem = await filesystemOf(WORKSPACES_DIR)
+    view.hostFreeBytes = (await filesystemOf(path.dirname(store.image || STORE_FILE)))?.freeBytes ?? 0
+  }
+  return view
 }
 
 let lastTick = 0
@@ -207,6 +277,10 @@ export async function tick({ reason = 'timer' } = {}) {
     const { aging } = await readSettings()
     lastTick = Date.now()
     const now = Date.now()
+    // A store that is not mounted is not a machine with no workspaces (store.mjs).
+    const store = await storeState(WORKSPACES_DIR)
+    if (!store.ready) throw new Error(store.why)
+    const clone = store.mode === 'clone'
     // A roster that could not be read is not a machine with nothing running. With no threads
     // every chat's last activity falls back to its launch, so a failed scan used to make a
     // chat somebody was in the middle of look idle since the day it started — archived now,
@@ -228,11 +302,11 @@ export async function tick({ reason = 'timer' } = {}) {
       // under the same rule as every delete here — clean and pushed only. One that is not is
       // promoted to a chat instead, so work nobody saw is never kept where nobody can see it.
       // Until then it is aged as any chat is: its quiet session ended after `endIdleHours`.
-      if (ws.routine && !ws.routine.promoted && QUIET_ENDINGS.has(ws.routine.outcome) && now - (ws.routine.endedAt || 0) >= RUN_KEEP_MS) {
+      if (endedQuietly(ws.routine) && now - (ws.routine.endedAt || 0) >= RUN_KEEP_MS) {
         const res = await remove(ws, threads)
         if (res.ok) {
           done.deleted.push(ws.id)
-          logDecision('deleted', { workspace: ws.id, name: ws.name, routine: ws.routine.id, run: ws.routine.runId, reason })
+          logDecision('deleted', { workspace: ws.id, name: ws.name, routine: ws.routine.id, run: ws.routine.runId, ...leftOf(res), reason })
           logRunEvent(ws.routine.id, ws.routine.runId, 'deleted', { workspace: ws.id })
         } else {
           await markWorkspace(ws.id, { kept: res.error })
@@ -243,6 +317,20 @@ export async function tick({ reason = 'timer' } = {}) {
           logRunEvent(ws.routine.id, ws.routine.runId, 'promoted', { reason: 'kept', because: res.error })
         }
         continue
+      }
+      if (keptUnread(ws, since, mine)) {
+        const res = await remove(ws, threads)
+        if (res.ok) {
+          done.deleted.push(ws.id)
+          logDecision('deleted', { workspace: ws.id, name: ws.name, routine: ws.routine.id, run: ws.routine.runId, was: ws.kept, ...leftOf(res), reason })
+          logRunEvent(ws.routine.id, ws.routine.runId, 'deleted', { workspace: ws.id })
+          continue
+        }
+        // Said once, not at every pass; still refused, it is aged as any chat is.
+        if (ws.kept !== res.error) {
+          await markWorkspace(ws.id, { kept: res.error })
+          logDecision('kept', { workspace: ws.id, name: ws.name, because: res.error, routine: ws.routine.id })
+        }
       }
       // End: a session quiet for `endIdleHours` gives its memory back, and its chat stays on the
       // list; the person's next message resumes it (launchers.md). Its prompt cache went cold an
@@ -292,7 +380,7 @@ export async function tick({ reason = 'timer' } = {}) {
         const res = await remove(ws, threads)
         if (res.ok) {
           done.deleted.push(ws.id)
-          logDecision('deleted', { workspace: ws.id, name: ws.name, idleDays: Math.floor(idleMs / DAY_MS), archivedDays: Math.floor((now - since) / DAY_MS), reason })
+          logDecision('deleted', { workspace: ws.id, name: ws.name, idleDays: Math.floor(idleMs / DAY_MS), archivedDays: Math.floor((now - since) / DAY_MS), ...leftOf(res), reason })
         } else {
           if (ws.kept !== res.error) await markWorkspace(ws.id, { kept: res.error })
           done.kept.push(ws.id)
@@ -302,7 +390,7 @@ export async function tick({ reason = 'timer' } = {}) {
     }
     // The disk budget: oldest-idle first, clean and pushed only, until under.
     if (aging.diskBudgetGB > 0) {
-      let used = await sizeOf(WORKSPACES_DIR)
+      let used = await workspacesUsed(clone)
       const budget = aging.diskBudgetGB * 1024 * 1024 * 1024
       if (used > budget) {
         const candidates = workspaces
@@ -313,12 +401,12 @@ export async function tick({ reason = 'timer' } = {}) {
           if (used <= budget) break
           const live = threads.some((t) => t.workspace?.id === ws.id && t.running)
           if (live) continue
-          const size = await sizeOf(ws.dir)
+          const size = await ownSize(ws.dir, clone)
           const res = await remove(ws, threads)
           if (res.ok) {
             used -= size
             done.budget.push(ws.id)
-            logDecision('budget', { workspace: ws.id, name: ws.name, freedBytes: size, reason })
+            logDecision('budget', { workspace: ws.id, name: ws.name, freedBytes: size, ...leftOf(res), reason })
           } else {
             logDecision('kept', { workspace: ws.id, name: ws.name, because: res.error, budget: true })
           }
@@ -373,6 +461,12 @@ async function remove(ws, threads) {
     return { ok: false, error: String(err?.message || err) }
   }
 }
+
+/**
+ * A delete's removals left on the source (workspaces.md `publishBeforeDelete`), for its line: a
+ * removal waits on the person's yes, which a delete cannot ask for, so it is said, not refused.
+ */
+const leftOf = (res) => (res.left?.length ? { left: res.left } : {})
 
 /**
  * A step that failed inside a pass goes in the log and the pass carries on: one session that

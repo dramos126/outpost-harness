@@ -3,7 +3,7 @@
  *
  * `yarn typecheck` parses the JavaScript but does not check it (tsconfig.json, `checkJs:
  * false`), and the build bundles whatever parses — so a name that does not exist ships, and
- * fails only when the line runs. 8de25a0 is the case: `${e}` from a Groovy sample sat
+ * fails only when the line runs. It has happened: `${e}` from a Groovy sample sat
  * unescaped inside a template literal in a settings file, threw a ReferenceError as the module
  * loaded, and the whole page drew nothing.
  *

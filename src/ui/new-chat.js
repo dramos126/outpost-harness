@@ -17,9 +17,14 @@ const escape = (s) =>
 /**
  * Every tool group a chat can be given (mcp/index.mjs TOOL_GROUPS). A group whose integration is
  * not set up is not offered to the session anyway (integrations.md, *Only tools that can work*),
- * and a Jenkins job the chat's repos do not name is still refused or asked about.
+ * and starting a Jenkins job still goes by the job's level (integrations-ci-levels.md). Home
+ * Assistant's write tools ask the person unless their own message asked for the change
+ * (integrations-homeassistant.md). Monarch's reach a chat only from here or its repo's Tools, and
+ * each change asks the person (integrations-monarch.md). Google's likewise; deleting and sharing
+ * ask, an edit nobody asked for asks once (integrations-google.md). Cloudflare's likewise; a plan the
+ * person did not ask for by name asks once (integrations-cloudflare.md).
  */
-const ALL_TOOLS = ['memory', 'catalogue', 'github', 'jenkins:read', 'jenkins:build']
+const ALL_TOOLS = ['memory', 'catalogue', 'github', 'jenkins:read', 'jenkins:build', 'jenkins:jobs', 'homeassistant:read', 'homeassistant:write', 'monarch:read', 'monarch:write', 'google:read', 'google:write', 'cloudflare:read', 'cloudflare:write']
 
 /** The model a chat gets when none is chosen (catalogue.mjs DEFAULT_MODEL). */
 const DEFAULT_MODEL = 'Opus'

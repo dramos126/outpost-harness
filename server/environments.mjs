@@ -12,6 +12,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { environmentByName } from './config.mjs'
 import { SECRETS_DIR, knownFingerprint, sshArgsFor } from './secrets/index.mjs'
+import { hostKey, watch } from './integration-health.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -49,17 +50,51 @@ export async function sshWrapper(env) {
   return file
 }
 
+/** What a host's health record is about: saved otherwise, it is another host. */
+export const hostAddress = (env) => `${env.user}@${env.host}:${env.port || 22}|${env.key || ''}`
+
+const SSH_FAILURES = [
+  ['hostkey', /REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed/i],
+  ['refused', /Permission denied \(|Too many authentication failures/i],
+  ['unreachable', /ssh: connect to host|Could not resolve hostname|kex_exchange_identification|ssh_exchange_identification|Connection (closed|reset) by|Connection timed out|Timeout, server .+ not responding|client_loop: send disconnect/i],
+]
+
+/**
+ * What a command's end says of the host: a `failed` kind, or ''. Only ssh's own failures (exit
+ * 255) count: any other code is the command's, on a host that was reached and let us in.
+ */
+export const sshFailure = (code, stderr) => (code === 255 ? SSH_FAILURES.find(([, re]) => re.test(String(stderr)))?.[0] || '' : '')
+
+/**
+ * Where one command on a host notes how it went, for everything that runs one. A command that
+ * failed by itself (a file not there) changes nothing.
+ */
+export function watchHost(env) {
+  const note = watch(hostKey(env.name), hostAddress(env))
+  return {
+    ...note,
+    ran(code, stderr) {
+      if (code === 0) note.worked()
+      else note.failed(sshFailure(code, stderr))
+    },
+  }
+}
+
 /** Run one command on the environment. Throws with ssh's last line on failure. */
 export async function sshRun(env, command, { timeout = 60000 } = {}) {
+  const note = watchHost(env)
   const { args, target } = await sshTarget(env)
   try {
     // `--`: what follows is the target and its command, never an option, whatever it begins with.
     // Not in `sshWrapper`, whose callers may put options after the target, as ssh allows.
     const { stdout } = await execFileAsync('ssh', [...args, '--', target, command], { timeout, maxBuffer: 16 * 1024 * 1024 })
+    note.worked()
     return stdout
   } catch (err) {
+    note.ran(err?.code, err?.stderr)
     const tail = String(err?.stderr || err?.message || err).trim().split('\n').filter(Boolean).pop()
-    throw new Error(tail || 'ssh failed')
+    // `killed`: it outran `timeout`, which only the Test can read as a host not answering.
+    throw Object.assign(new Error(tail || 'ssh failed'), { killed: Boolean(err?.killed) })
   }
 }
 
@@ -72,6 +107,7 @@ export async function testEnvironment(name) {
   const env = await environmentByName(name)
   if (!env) return { ok: false, error: 'No such environment' }
   if (!env.key) return { ok: false, error: 'Choose a key for it first' }
+  const note = watchHost(env)
   try {
     const out = await sshRun(
       env,
@@ -79,6 +115,7 @@ export async function testEnvironment(name) {
       { timeout: 25000 }
     )
     const [hostname, toolsLine] = out.trim().split('\n')
+    note.worked()
     return {
       ok: true,
       hostname: hostname || env.host,
@@ -87,6 +124,8 @@ export async function testEnvironment(name) {
       checkedAt: Date.now(),
     }
   } catch (err) {
+    // The Test's command is over in a moment: one that outran it is a host not answering.
+    if (err.killed) note.failed('unreachable', 'TimeoutError')
     const msg = err.message || 'Could not connect'
     const changed = /REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed/i.test(msg)
     return {

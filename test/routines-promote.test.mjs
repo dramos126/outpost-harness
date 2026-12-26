@@ -25,13 +25,32 @@ fs.writeFileSync(
   path.join(tmp, 'workspaces', 'w1', 'workspace.json'),
   JSON.stringify({ id: 'w1', name: 'Docs · 15 Oct', status: 'ready', repos: [], tools: [], sessionIds: [sid], permissionMode: 'dontAsk', routine: { id: 'dddd0004', name: 'Docs', runId: 'rrrr0001' } })
 )
+// Two runs of a routine that says `changesMonarchInChat`: one whose token was minted for it, and
+// one whose manifest alone says so, as a run that wrote its own manifest would.
+for (const id of ['w3', 'w4']) {
+  fs.mkdirSync(path.join(tmp, 'workspaces', id), { recursive: true })
+  fs.writeFileSync(
+    path.join(tmp, 'workspaces', id, 'workspace.json'),
+    JSON.stringify({ id, name: 'Budget · 27 Dec', status: 'ready', repos: [], tools: [], sessionIds: [], permissionMode: 'dontAsk', routine: { id: 'dddd0005', name: 'Budget', runId: `rrrr000${id.slice(1)}`, readsMonarch: true, changesMonarchInChat: true } })
+  )
+}
 fs.mkdirSync(process.env.OUTPOST_DATA, { recursive: true })
+// A walk test's run, and its session.
+const walkDir = path.join(tmp, 'workspaces', 'w5')
+const walkSession = path.join(process.env.OUTPOST_SESSIONS, 'b1b1b1b1')
+for (const d of [walkDir, walkSession]) fs.mkdirSync(d, { recursive: true })
+fs.writeFileSync(
+  path.join(walkDir, 'workspace.json'),
+  JSON.stringify({ id: 'w5', name: 'Walk · 27 Dec', status: 'ready', repos: [], tools: [], primary: walkDir, sessionIds: [], permissionMode: 'dontAsk', routine: { id: 'dddd0006', name: 'Walk', runId: 'rrrr0005', walkTest: true } })
+)
+const session = (id, dir, cwd, workspaceId, sessionId) => ({ id, dir, unit: `outpost-session-${id}`, cwd, workspaceId, sessionId, model: 'claude-sonnet-4-5', startedAt: 1, args: ['--mcp-config', 'mcp.json', '--permission-mode', 'dontAsk', '--model', 'sonnet'], env: {}, approvalTool: 'mcp__outpost__approve', rules: '' })
 fs.writeFileSync(
   path.join(process.env.OUTPOST_DATA, 'structured.json'),
   JSON.stringify({
     version: 1,
     sessions: {
-      a0a0a0a0: { id: 'a0a0a0a0', dir: sdir, unit: 'outpost-session-a0a0a0a0', cwd: path.join(tmp, 'workspaces', 'w1'), workspaceId: 'w1', sessionId: sid, model: 'claude-sonnet-4-5', startedAt: 1, args: ['--mcp-config', 'mcp.json', '--permission-mode', 'dontAsk', '--model', 'sonnet'], env: {}, approvalTool: 'mcp__outpost__approve', rules: '' },
+      a0a0a0a0: session('a0a0a0a0', sdir, path.join(tmp, 'workspaces', 'w1'), 'w1', sid),
+      b1b1b1b1: session('b1b1b1b1', walkSession, walkDir, 'w5', 'walk-sid'),
     },
   })
 )
@@ -58,6 +77,8 @@ mock.module('node:child_process', {
 })
 
 const { promoteRun, routineContextFor } = await import('../server/workspaces/index.mjs')
+const { mintMcpToken } = await import('../server/mcp/index.mjs')
+const groupsOf = (id) => Object.values(JSON.parse(fs.readFileSync(path.join(process.env.OUTPOST_DATA, 'mcp-tokens.json'), 'utf8')).tokens).find((t) => t.workspaceId === id).groups
 const structured = await import('../server/launchers/structured.mjs')
 
 test('a run nobody watched is unattended until promoted', async () => {
@@ -93,4 +114,36 @@ test('the person’s next message resumes it in that mode, with the approval bar
 test('a workspace that is not a run is not promoted', async () => {
   fs.mkdirSync(path.join(tmp, 'workspaces', 'w2'), { recursive: true })
   assert.equal(await promoteRun('w2'), null)
+})
+
+test('promoted: a token minted to change Monarch in its chat gains Monarch, and the manifest alone grants nothing', async () => {
+  await mintMcpToken('w3', ['work', 'routine', 'monarch:read'], { monarchInChat: true })
+  await mintMcpToken('w4', ['work', 'routine', 'monarch:read'])
+  assert.ok(!groupsOf('w3').includes('monarch:write'), 'nothing while the run goes')
+  await promoteRun('w3', { outcome: 'needs-you', endedAt: 6 })
+  assert.deepEqual(groupsOf('w3'), ['work', 'routine', 'monarch:read', 'monarch:write'])
+  await promoteRun('w4', { outcome: 'needs-you', endedAt: 6 })
+  assert.deepEqual(groupsOf('w4'), ['work', 'routine', 'monarch:read'])
+})
+
+test('promoted: a build run’s own tools go as its chat gets a chat’s', async () => {
+  const { promoteMcpToken } = await import('../server/mcp/index.mjs')
+  await mintMcpToken('w6', ['lane', 'github', 'approval'], { workInChat: true })
+  await promoteMcpToken('w6')
+  assert.deepEqual(groupsOf('w6'), ['github', 'approval', 'work', 'homeassistant:read'])
+})
+
+test('a walk test’s run is denied writes and commands; promoted, its chat has what any chat has', async () => {
+  const denied = async () => {
+    await structured.restart(await structured.latestForSession('walk-sid'))
+    return JSON.parse(fs.readFileSync(path.join(walkDir, '.claude', 'settings.local.json'), 'utf8')).permissions.deny
+  }
+  await mintMcpToken('w5', ['routine'], { workInChat: true })
+  const before = await denied()
+  for (const tool of ['Edit', 'Write', 'Bash', 'Agent']) assert.ok(before.includes(tool), tool)
+  await promoteRun('w5', { outcome: 'needs-you', endedAt: 7 })
+  assert.deepEqual(groupsOf('w5'), ['routine', 'work', 'homeassistant:read'])
+  const after = await denied()
+  for (const tool of ['Edit', 'Write', 'Bash', 'Agent']) assert.ok(!after.includes(tool), tool)
+  assert.ok(after.includes('Bash(git push)'), 'the floor stays')
 })

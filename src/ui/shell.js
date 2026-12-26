@@ -24,6 +24,8 @@ export const ICON = {
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>',
   send: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a1 1 0 0 1 .7.3l6 6a1 1 0 0 1-1.4 1.4L13 6.4V20a1 1 0 1 1-2 0V6.4l-4.3 4.3a1 1 0 1 1-1.4-1.4l6-6A1 1 0 0 1 12 3z"/></svg>',
   term: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg>',
+  // A hammer: the Builds tab.
+  hammer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 12-8.5 8.5a2.1 2.1 0 0 1-3-3L12 9M18 15l4-4M21.5 11.5l-1.9-1.9a2 2 0 0 1-.6-1.4V7l-2.3-2.3A6 6 0 0 0 12.4 3H9l.9.8A6 6 0 0 1 12 8.4V10l2 2h1.2a2 2 0 0 1 1.4.6l1.9 1.9"/></svg>',
   box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>',
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>',
   panel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>',
@@ -58,8 +60,9 @@ const CHAT_MIN = 480
 const SWIPE_CLOSE_PX = 40
 /** Which of the details column's sections are open: `{ workspace, activity }`, per browser like the width. Files has none: on a wide screen it is not in the stacked view at all, and is the whole column in its mode. */
 const SECTIONS_KEY = 'outpost.rightSections'
-/** Which of the sidebar's tabs is showing, `chats` or `routines`, per browser like the width. */
+/** Which of the sidebar's tabs is showing, one of `TABS`, per browser like the width. */
 const TAB_KEY = 'outpost.sideTab'
+const TABS = ['chats', 'routines', 'builds']
 
 /** A stored object, or `{}` for none or one that will not parse — the defaults then stand. */
 const readJson = (s) => {
@@ -93,6 +96,23 @@ const clampRight = (w) => Math.min(RIGHT_MAX, Math.max(RIGHT_MIN, Math.round(w))
 
 const escape = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+
+/** A `foundEntries` entry as the search's row: the snippet's «» are the index's match marks. */
+export function foundRow(e) {
+  const h = e.hit
+  const snippet = `<div class="s">${escape(h.snippet || '').replace(/«/g, '<mark>').replace(/»/g, '</mark>')}</div>`
+  if (!e.state) return `<div class="hit"><div class="t"><span class="kind">${escape(h.kind)}</span>${escape(h.title)}</div>${snippet}</div>`
+  // The list's own title, so the row is the chat the person knows; the first prompt in the hover.
+  const title = `<div class="t"><span class="kind">chat</span>${escape(e.chat?.title || h.title || 'Untitled')}</div>`
+  const more = e.more ? `<span>+${e.more} more in this chat</span>` : ''
+  if (e.state === 'open') {
+    return `<button class="hit open" data-open="${escape(e.chat.id)}" title="${escape(e.chat.preview || 'Open this chat')}">${title}${snippet}${more ? `<div class="m">${more}</div>` : ''}</button>`
+  }
+  if (e.state === 'archived') {
+    return `<div class="hit" title="${escape(e.chat.preview || '')}">${title}${snippet}<div class="m"><span class="st">Archived</span>${more}<button class="btn ghost sm" data-restore="${escape(e.chat.id)}" title="Put this chat back on the list, resume its session and open it">Restore</button></div></div>`
+  }
+  return `<div class="hit gone" title="Its transcript is gone, or it ran outside any workspace: there is no chat to open, only what the index kept of it">${title}${snippet}<div class="m"><span class="st">No longer on the list</span>${more}</div></div>`
+}
 
 /** The page's own phone breakpoint, the same two conditions the stylesheet uses (ui.md). */
 const PHONE = '(max-width: 760px), (max-height: 500px)'
@@ -161,8 +181,11 @@ export class Shell {
    * button, pressed, and `onBulkCancel()` its Cancel. `onTab(tab)` is the sidebar's tab changed.
    * `onNewRoutine()` is the same New button pressed while Routines shows.
    */
-  constructor(root, { onNewChat, onNewRoutine, onSettings, onBack, onSearch, onRightToggle, onRightMode, onFileExpand, onRightClose, onArchived, onBulk, onBulkCancel, onTab }) {
+  constructor(root, { onNewChat, onNewRoutine, onSettings, onBack, onSearch, onRightToggle, onRightMode, onFileExpand, onRightClose, onArchived, onBulk, onBulkCancel, onTab, onOpen, onRestore }) {
     this.onTab = onTab || (() => {})
+    // A chat the search found: opened, or an archived one restored (`setFound`).
+    this.onOpen = onOpen || (() => {})
+    this.onRestore = onRestore || (() => {})
     this.onArchived = onArchived
     this.onBulk = onBulk || (() => {})
     this.onBulkCancel = onBulkCancel || (() => {})
@@ -187,7 +210,7 @@ export class Shell {
           <button class="btn icon" id="btn-settings" title="Settings" aria-label="Settings">${ICON.gear}<span class="ws-badge" hidden></span></button>
           <button class="btn icon side-toggle" id="btn-collapse" title="Hide the chat list" aria-label="Hide the chat list">${ICON.panel}</button>
         </header>
-        <div class="side-tabs" role="tablist" aria-label="Chats or routines"><button class="tab" role="tab" data-tab="chats">${ICON.bubble}<span>Chats</span></button><button class="tab" role="tab" data-tab="routines"><span class="glyph" aria-hidden="true">↻</span><span>Routines</span><span class="n" hidden></span></button></div>
+        <div class="side-tabs" role="tablist" aria-label="Chats, routines or builds"><button class="tab" role="tab" data-tab="chats">${ICON.bubble}<span>Chats</span></button><button class="tab" role="tab" data-tab="routines"><span class="glyph" aria-hidden="true">↻</span><span>Routines</span><span class="n" hidden></span></button><button class="tab" role="tab" data-tab="builds" hidden>${ICON.hammer}<span>Builds</span><span class="n" hidden></span></button></div>
         <div class="side-tools">
           <label class="search">${ICON.search}<input type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" /></label>
           <button class="btn primary icon" id="btn-new" title="New chat (C)" aria-label="New chat">${ICON.plus}</button>
@@ -196,6 +219,7 @@ export class Shell {
         <div class="picking" hidden><span>Tap the chats to archive, then press Archive.</span><button class="btn ghost" id="btn-bulk-cancel">Cancel</button></div>
         <div class="chats"></div>
         <div class="routines" hidden></div>
+        <div class="builds" hidden></div>
         <div class="found" hidden></div>
         <button class="archived-link" id="btn-archived" hidden></button>
         <footer class="side-foot">
@@ -247,6 +271,7 @@ export class Shell {
     this.$ = (sel) => this.el.querySelector(sel)
     this.chats = this.$('.chats')
     this.routinesEl = this.$('.routines')
+    this.buildsEl = this.$('.builds')
     this.runEl = this.$('.runpanel')
     this.found = this.$('.found')
     this.main = this.$('.main')
@@ -266,7 +291,9 @@ export class Shell {
     this.expanded = { workspace: true, activity: true, run: true, ...readJson(store.get(SECTIONS_KEY)) }
     // A `files` key saved before Files lost its fold state is not read.
     delete this.expanded.files
-    this.tab = store.get(TAB_KEY) === 'routines' ? 'routines' : 'chats'
+    this.tab = TABS.includes(store.get(TAB_KEY)) ? store.get(TAB_KEY) : 'chats'
+    // A remembered Builds tab is drawn until the first roster says whether there is one.
+    this._showBuilds(this.tab === 'builds')
     this._applySide()
     this._applyTab()
     this._applyRight()
@@ -522,6 +549,12 @@ export class Shell {
     this.$('#btn-bulk').addEventListener('click', () => this.onBulk())
     this.$('#btn-bulk-cancel').addEventListener('click', () => this.onBulkCancel())
     this.$('.ver-reload').addEventListener('click', () => location.reload())
+    this.found.addEventListener('click', (e) => {
+      const restore = e.target.closest('[data-restore]')
+      if (restore) return this.onRestore(restore.dataset.restore)
+      const open = e.target.closest('[data-open]')
+      if (open) this.onOpen(open.dataset.open)
+    })
     this.setBulk(null)
   }
 
@@ -556,12 +589,12 @@ export class Shell {
   }
 
   /**
-   * The sidebar's tab: Chats or Routines (routines.md *In the sidebar*). They share the search,
-   * the width and the rail; what else in the sidebar is only the chats' is hidden by the
+   * The sidebar's tab: Chats, Routines (routines.md *In the sidebar*) or Builds. They share the
+   * width and the rail, the first two the search; what else is not a tab's is hidden by the
    * stylesheet off `data-tab`. Remembered, guarded like the width.
    */
   setTab(tab) {
-    tab = tab === 'routines' ? 'routines' : 'chats'
+    tab = TABS.includes(tab) ? tab : 'chats'
     if (tab === this.tab) return
     this.tab = tab
     store.set(TAB_KEY, tab)
@@ -579,6 +612,7 @@ export class Shell {
     }
     this.chats.hidden = this.tab !== 'chats'
     this.routinesEl.hidden = this.tab !== 'routines'
+    this.buildsEl.hidden = this.tab !== 'builds'
     this.$('.search input').placeholder = this.tab === 'routines' ? 'Search routines' : 'Search chats'
     // The one New button is the tab's: a chat under Chats, under Routines a chat that defines a
     // routine (routines.md *Defining chats*), started at once with no form.
@@ -589,10 +623,29 @@ export class Shell {
 
   /** The Routines tab's "? N": routines whose run came back as a chat that is waiting on you, in the rows' own ask glyph. */
   setRoutineCount(n) {
-    const el = this.$('.side-tabs .n')
+    this._tabCount('routines', n, `routine${n === 1 ? '' : 's'}`)
+  }
+
+  _tabCount(tab, n, what) {
+    const el = this.$(`.side-tabs [data-tab="${tab}"] .n`)
     el.hidden = !n
     el.innerHTML = n ? `${GLYPH.ask}<span>${Number(n)}</span>` : ''
-    el.title = n ? `${n} routine${n === 1 ? '' : 's'} waiting on you` : ''
+    el.title = n ? `${n} ${what} waiting on you` : ''
+  }
+
+  _showBuilds(show) {
+    this.$('.side-tabs [data-tab="builds"]').hidden = !show
+    this.$('.side').toggleAttribute('data-builds', show)
+  }
+
+  /**
+   * The roster's `builds` (lane.md, *The page*): whether there is a Builds tab, and its "? N" for
+   * what waits on you. The tab gone while it shows, the sidebar goes back to Chats.
+   */
+  setBuilds({ show, needs }) {
+    this._showBuilds(show)
+    this._tabCount('builds', show ? needs : 0, `build${needs === 1 ? '' : 's'}`)
+    if (!show && this.tab === 'builds') this.setTab('chats')
   }
 
   /** `list`, `chat`, `routine` or `settings`. The attribute is the whole of the routing. */
@@ -625,25 +678,20 @@ export class Shell {
     b.title = n ? `Settings — ${n} workspace${n === 1 ? '' : 's'} to decide on` : 'Settings'
   }
 
-  /** Hits from the index for the search box's words, drawn under the filtered list. */
-  setFound(hits, query) {
+  /**
+   * What the index found for the search box's words (`foundEntries`), drawn under the filtered
+   * list; no entries hides it. A chat on the list is a button that opens it; an archived one says
+   * so and has Restore, as in the archived list; one the roster no longer has says that and is
+   * not a button. Memory and doc hits are read in place. Redrawn on every roster, so an entry's
+   * state follows the chat's — unchanged, the DOM is left alone, and with it the hover and scroll.
+   */
+  setFound(entries, query) {
     const el = this.found
-    if (!query || !hits) {
-      el.hidden = true
-      el.innerHTML = ''
-      return
-    }
-    el.hidden = false
-    el.innerHTML =
-      `<div class="sec">From memory and docs</div>` +
-      (hits.length
-        ? hits
-            .map(
-              (h) =>
-                `<div class="hit"><div class="t"><span class="kind">${escape(h.kind)}</span>${escape(h.title)}</div><div class="s">${escape(h.snippet).replace(/«/g, '<mark>').replace(/»/g, '</mark>')}</div></div>`
-            )
-            .join('')
-        : `<div class="nothing">Nothing in memory or docs matches.</div>`)
+    const html = !query || !entries ? '' : `<div class="sec">From memory and docs</div>` + (entries.length ? entries.map(foundRow).join('') : `<div class="nothing">Nothing in memory or docs matches.</div>`)
+    if (html === this.foundHtml) return
+    this.foundHtml = html
+    el.hidden = !html
+    el.innerHTML = html
   }
 
   /** Say the stream is down and the page is working off its last fetch. */

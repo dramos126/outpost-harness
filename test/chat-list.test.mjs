@@ -37,7 +37,7 @@ test('a working chat says its tool beside the time, the detail in the hover', ()
 })
 
 test('a subagent wait and a stall are said short', () => {
-  const t = { activity: 'Waiting on the trader subagent' }
+  const t = { activity: 'Waiting on the tester subagent' }
   assert.equal(statusWords(t, 'working', '').short, 'Waiting on subagent')
   const now = Date.now()
   const s = statusWords({ retry: { nextAt: now + 42 * 60000 } }, 'stalled', '', now)

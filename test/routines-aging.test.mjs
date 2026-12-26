@@ -82,6 +82,31 @@ test('one holding unpushed work is never deleted: it is promoted to a chat, with
   assert.equal(runEvents[0][2], 'promoted')
 })
 
+test('a run that is a chat only because it was kept goes once its delete is taken; one with a question, or used by the person, stays', async () => {
+  deleted.length = 0
+  marked.length = 0
+  promoted.length = 0
+  const kept = 'docs has commits that are not pushed. Push the branch first, or delete anyway.'
+  const old = now - RUN_KEEP_MS * 2
+  const chat = (id, extra = {}) => ({ ...run(id, 'done', old, { promoted: true }), kept, ...extra })
+  workspaces = [chat('landed'), chat('spoken', { spokenAt: now }), chat('pinned', { pinned: true }), chat('restored', { restoredAt: now }), chat('question', { kept: '' })]
+  refuse = kept
+  await tick()
+  assert.deepEqual([deleted, marked, promoted], [[], [], []], 'still refused for the same reason: nothing said again')
+  refuse = ''
+  await tick()
+  assert.deepEqual(deleted, ['landed'])
+})
+
+test('a walk’s run is never a chat, so a day after it ended it goes however it ended', async () => {
+  deleted.length = 0
+  refuse = ''
+  const old = now - RUN_KEEP_MS - 1000
+  workspaces = [run('walk-fail', 'needs-you', old, { walkTest: true }), run('walk-broke', 'failed', old, { walkTest: true }), run('walk-fresh', 'needs-you', now - 1000, { walkTest: true })]
+  await tick()
+  assert.deepEqual(deleted.sort(), ['walk-broke', 'walk-fail'])
+})
+
 // A chat that defines a routine (routines.md, *Defining chats*) is never deleted while its
 // routine is on disk; an unsaved draft, or one whose routine is gone, ages like any chat.
 test('a defining chat whose routine exists is kept; a draft and an orphan are deleted after the grace', async () => {

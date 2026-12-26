@@ -28,7 +28,7 @@ mock.module('../server/secrets/index.mjs', {
   },
 })
 mock.module('../server/notify/index.mjs', { namedExports: { notify: async () => ({ ok: true }) } })
-mock.module('../server/workspaces/catalogue.mjs', { namedExports: { CONFIG_DIR: CONFIG } })
+mock.module('../server/workspaces/catalogue.mjs', { namedExports: { CONFIG_DIR: CONFIG, setWalkVerdict: async () => true } })
 mock.module('../server/workspaces/index.mjs', {
   namedExports: {
     createWorkspace: async (spec) => {
@@ -50,7 +50,7 @@ mock.module('../server/workspaces/index.mjs', {
   },
 })
 
-const { configureRoutines, saveRoutine, deleteRoutine, listRoutines, runByCall, runLogOf, flushRoutineWrites, whenOf } = await import('../server/state/routines.mjs')
+const { configureRoutines, saveRoutine, deleteRoutine, listRoutines, runByCall, runLogOf, flushRoutineWrites, whenOf, nextCached, nextOf } = await import('../server/state/routines.mjs')
 const { callAllowed, callData, makeCallToken } = await import('../server/state/triggers.mjs')
 configureRoutines({ roster: async () => ({ threads: [], workspaces }) })
 
@@ -62,6 +62,34 @@ test('a call trigger is named for its URL, once across every routine, and said i
   await assert.rejects(saveRoutine({ name: 'other', prompt: 'p', triggers: [{ kind: 'call', name: 'website-push' }] }), /already starts the routine "Docs on push"/)
   const [listed] = await listRoutines()
   assert.deepEqual(listed.calls, [{ name: 'website-push', path: '/api/triggers/website-push', configured: false, hint: '' }])
+})
+
+test('next starts are worked out again only when the first comes due or the routine changes', () => {
+  const iso = (ms) => new Date(ms).toISOString()
+  const r = { id: 'feed0001', enabled: true, triggers: [{ kind: 'time', cron: '45 1 4 1,4,7,10 *', tz: 'America/New_York' }] }
+  const t0 = Date.parse('2026-12-11T15:00:00Z')
+  const first = nextCached(r, {}, t0)
+  assert.deepEqual(first.map(iso), ['2027-01-04T06:45:00.000Z', '2027-04-04T05:45:00.000Z', '2027-07-04T05:45:00.000Z'])
+  // A minute, a day, the last moment before it: the same answer, not worked out again.
+  for (const later of [t0 + 60000, t0 + 86400000, first[0] - 1]) assert.equal(nextCached(r, {}, later), first)
+  const due = nextCached(r, {}, first[0])
+  assert.notEqual(due, first)
+  assert.deepEqual(due, nextOf(r, {}, first[0]))
+  assert.equal(due[0], first[1])
+
+  // A change to the routine is worked out at once; an empty answer is kept an hour at most.
+  const paused = { ...r, enabled: false }
+  const asked = first[0] + 60000
+  const none = nextCached(paused, {}, asked)
+  assert.deepEqual(none, [])
+  assert.equal(nextCached(paused, {}, asked + 59 * 60000), none)
+  assert.notEqual(nextCached(paused, {}, asked + 60 * 60000), none)
+
+  // A one-shot that has fired is gone from the answer at once: what has fired is in the key.
+  const at = t0 + 3 * 86400000
+  const once = { id: 'feed0002', enabled: true, triggers: [{ kind: 'time', at, tz: 'UTC' }] }
+  assert.deepEqual(nextCached(once, {}, t0), [at])
+  assert.deepEqual(nextCached(once, { [at]: t0 + 1000 }, t0 + 2000), [])
 })
 
 test('a trigger’s token: closed until made, only that token opens it, and the page sees its end alone', async () => {

@@ -375,6 +375,12 @@ export class RoutinePage {
       repos.length ? repos.join(', ') : 'no repos',
       r.model ? modelLabel(r.model) : 'default model',
       `${MAY_DO[r.permissionMode || 'dontAsk'] || r.permissionMode}`,
+      // Its runs hold Home Assistant's write tools (integrations-homeassistant.md).
+      r.changesHome ? 'changes Home Assistant' : '',
+      // Its runs hold Monarch's read tools (integrations-monarch.md).
+      r.readsMonarch ? 'reads Monarch' : '',
+      // A run promoted to a chat gets Monarch's change tools, each change asked (integrations-monarch.md).
+      r.changesMonarchInChat ? 'changes Monarch in its chat' : '',
     ]
       .filter(Boolean)
       .join(' · ')

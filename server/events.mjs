@@ -120,6 +120,8 @@ function signatureOf(payload) {
       [JSON.stringify(payload.appearance || null)],
       // The sidebar's routines (routines.md): a run starting or ending, a routine saved or paused.
       [JSON.stringify(payload.routines || null)],
+      // The Builds tab (lane.md): a build starting or ending, a hold, GitHub going quiet.
+      [JSON.stringify(payload.builds || null)],
       // The unsaved defining chats, the Routines tab's Draft rows (routines.md).
       [JSON.stringify(payload.drafts || null)],
       // A workspace moving through its preparation, or a checkout's git status changing, is

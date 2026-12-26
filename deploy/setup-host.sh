@@ -25,9 +25,13 @@ step "packages"
 sudo apt-get update
 sudo apt-get install -y git python3 openssh-client rsync curl podman uidmap slirp4netns
 
-# Node from nodesource, not Ubuntu's (too old) nor a version manager's (a unit cannot see it).
+# Node from nodesource, not Ubuntu's (too old) nor a version manager's. outpost.service finds node
+# on the PATH systemd gives a unit, so only that PATH is asked: a shell with nvm loaded has a node
+# the unit never sees. Put first for the steps below too, so they run the node the unit will.
+unit_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+export PATH="$unit_path:$PATH"
 node_ok() {
-  command -v node >/dev/null && node -e '
+  PATH="$unit_path" command -v node >/dev/null && PATH="$unit_path" node -e '
     const [a, b] = process.versions.node.split(".").map(Number)
     process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)'
 }
@@ -37,7 +41,7 @@ if node_ok; then
 else
   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
   sudo apt-get install -y nodejs
-  node_ok || { echo "setup-host.sh: node is still older than 22.18" >&2; exit 1; }
+  node_ok || { echo "setup-host.sh: the system's node is still older than 22.18: $(PATH="$unit_path" command -v node)" >&2; exit 1; }
 fi
 
 # Left signed out on purpose: chats sign in from the page (README step 6).
@@ -62,6 +66,18 @@ fi
 cd "$root"
 $yarn install --immutable
 $yarn build
+
+# Before Outpost first starts, while the workspaces folder is still empty. Optional: without it
+# a chat on a repo with a write dataset copies that dataset whole (workspaces-data.md, *Clones*).
+step "workspace store"
+if deploy/make-store.sh --check; then
+  :
+elif [ -r /dev/tty ] && read -r -p "This disk cannot clone files. Make a workspace store (an XFS image, sudo once)? [y/N] " answer </dev/tty && [ "$answer" = "y" ]; then
+  deploy/make-store.sh
+else
+  echo "skipped; make one later with: deploy/make-store.sh"
+fi
+
 deploy/install.sh
 node tools/install-hooks.mjs ~
 

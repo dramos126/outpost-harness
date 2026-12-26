@@ -72,7 +72,8 @@ export async function postDiscord(url, { title, description, color = COLOR.grey,
 export const quote = (text) => `> ${String(text ?? '').replace(/[\r\n\u0085\u2028\u2029]+/g, ' ').trim()}`
 
 const ROW = /^\s*\|.*\|\s*$/
-const RULE = /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*(:?-{3,}:?\s*)?$/
+// No two `\s*` side by side: a long line of spaces was tried every way of sharing them out.
+const RULE = /^\s*(?:\|\s*)?(?::?-{3,}:?\s*\|\s*)+(?::?-{3,}:?\s*)?$/
 const cellsOf = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim())
 
 /**
@@ -123,6 +124,8 @@ export function looksLikeWebhook(url) {
   try {
     const u = new URL(String(url))
     if (u.protocol !== 'https:') return false
+    // `fetch` refuses a user or password in an address with an error that quotes all of it.
+    if (u.username || u.password) return false
     if (!/(^|\.)discord(app)?\.com$/.test(u.hostname)) return false
     return /^\/api\/(v\d+\/)?webhooks\/\d+\/[\w-]+$/.test(u.pathname)
   } catch {

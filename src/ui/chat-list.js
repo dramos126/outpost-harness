@@ -151,11 +151,12 @@ export class ChatList {
     const needs = wantsYou(t, status)
     // What a chat that needs you is asking, in its own words (`ask`, harnesses.md), on a line of
     // its own: enough to decide whether to open it. Without one the status words say it. A
-    // routine's run that came back says its question as it ends (`routine_end`), not as an ask.
+    // routine's run that came back says its question as it ends (`routine_end`), not as an ask;
+    // a walk test's, with no routine in the list, carries that line itself (`said`).
     const run = runOf(t)
     const ran = run ? this.routines.get(run.id)?.lastRun : null
     // A ready handoff the person asked for is the decision it waits on (`handoffWaits`).
-    const quote = !needs ? '' : t.ask?.head || (ran?.outcome === 'needs-you' && ran.text) || (handoffWaits(t) ? 'Handoff ready — start fresh?' : '')
+    const quote = !needs ? '' : t.ask?.head || (ran?.outcome === 'needs-you' && ran.text) || run?.said || (handoffWaits(t) ? 'Handoff ready — start fresh?' : '')
     // What it is doing, beside the time on the first line: a working thread names it; a thread
     // that wants you says so in words rather than only in the mark. Short, since it
     // shares the line with the title; the whole of it is in its hover.

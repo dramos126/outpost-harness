@@ -3,6 +3,11 @@ name: gitleaks
 on:
   push:
   pull_request:
+# On a pull request the action asks GitHub for its commits; without pull-requests it crashes
+# with a 403 there, on every pull request, having scanned nothing.
+permissions:
+  contents: read
+  pull-requests: read
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -15,3 +20,5 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # The same release the export runs; the action's own default lags.
           GITLEAKS_VERSION: 8.30.1
+          # A comment needs write access; a hit fails the check and is named in the run.
+          GITLEAKS_ENABLE_COMMENTS: 'false'

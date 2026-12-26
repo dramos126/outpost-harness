@@ -1,9 +1,9 @@
 /**
  * Set the dashboard's username and password.
  *
- *   yarn passwd                 # prompts for both
- *   yarn passwd --user dave     # prompts for the password only
- *   yarn passwd --logout-all    # keep the password, drop every logged-in device
+ *   node tools/set-password.mjs                 # prompts for both
+ *   node tools/set-password.mjs --user dave     # prompts for the password only
+ *   node tools/set-password.mjs --logout-all    # keep the password, drop every logged-in device
  *
  * The password is read with echo off and never taken as an argument: an argument is visible
  * in `ps` to every other user on the box, and lands in shell history besides.

@@ -72,3 +72,20 @@ test('askOf quotes the head of the queue in one line', async () => {
   answer(ws, 'allow', { id: 't4', option: '1' })
   assert.equal(askOf(rec), null)
 })
+
+test('a question takes a written answer in place of a row, and a skip', async () => {
+  const { awaitApproval, answer } = await import('../server/launchers/structured.mjs')
+  const ws = 'ws-ask-written'
+  const input = { questions: [{ question: 'Where?', options: [{ label: 'File' }] }, { question: 'How?', options: [{ label: 'Fast' }] }] }
+  const done = awaitApproval(ws, { toolName: 'AskUserQuestion', input, toolUseId: 'w1' })
+  assert.deepEqual(answer(ws, 'allow', { id: 'w1', text: '  ' }), { ok: false, error: 'That row is not one of the options being asked' })
+  assert.equal(answer(ws, undefined, { id: 'w1', text: ' In a database ' }).chose, 'In a database')
+  answer(ws, 'allow', { id: 'w1', option: '1' })
+  assert.deepEqual((await done).updatedInput.answers, { 'Where?': 'In a database', 'How?': 'Fast' })
+
+  const skipped = awaitApproval(ws, { toolName: 'AskUserQuestion', input, toolUseId: 'w2' })
+  assert.equal(answer(ws, 'deny', { id: 'w2' }).chose, 'Skipped')
+  const r = await skipped
+  assert.equal(r.behavior, 'deny')
+  assert.match(r.message, /skipped this question/)
+})

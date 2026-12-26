@@ -22,13 +22,14 @@ import fsp from 'node:fs/promises'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import readline from 'node:readline'
 import { randomBytes } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { readJsonFile } from '../lib/fsutil.mjs'
+import { readJsonFile, readTail } from '../lib/fsutil.mjs'
 import { ONE_COMMAND_RULE, refusalFor } from './compound.mjs'
-import { REPLY_RULE } from './reply.mjs'
+import { profileForLaunch } from '../memory/index.mjs'
 import { CLAUDE_ENV_FILE } from '../claude-auth.mjs'
 import { uploadTitle } from '../uploads.mjs'
 import { CLAUDE_IN, ensureProjectMounts, podmanArgs, removeSessionContainers } from '../containers/index.mjs'
@@ -164,8 +165,12 @@ export function unitEnvOf(env) {
 /** `--append-system-prompt <text>`, or nothing when there is no text (a free-Bash chat with no rules). */
 const appendRules = (text) => (text ? ['--append-system-prompt', text] : [])
 
-export async function start({ dir, args = [], env = {}, workspaceId = '', approvalTool = '', rules = '', container = null, bashFree = false }) {
+export async function start({ dir, args = [], env = {}, workspaceId = '', approvalTool = '', rules = '', container = null, bashFree = false, resume = '' }) {
   await load()
+  // `resume` is a conversation to carry on in a new unit with no record of its own to restart
+  // from: a chat brought back after its workspace was deleted (workspaces.md `restoreWorkspace`).
+  // On the args, as `restart` puts it there, so a later restart strips and re-adds it.
+  if (resume) args = [...without(args, '--resume'), '--resume', resume]
   const id = randomBytes(4).toString('hex')
   const sdir = path.join(SESSIONS_DIR, id)
   await fsp.mkdir(sdir, { recursive: true, mode: 0o700 })
@@ -188,9 +193,9 @@ export async function start({ dir, args = [], env = {}, workspaceId = '', approv
     // Added here rather than kept in `args`, so a restart in place does not stack a second copy.
     // `rules` is the caller's standing instructions (workspaces' `WORK_RULE`), in the same one
     // flag: kept on the record, so a restart gives them again. A free-Bash chat drops the
-    // one-command rule, which is only about Bash becoming a prompt (launchers.md). The reply
-    // rule goes to every session.
-    ...appendRules([REPLY_RULE, bashFree ? '' : ONE_COMMAND_RULE, rules].filter(Boolean).join('\n\n')),
+    // one-command rule, which is only about Bash becoming a prompt (launchers.md). The person's
+    // profile goes to every session, read now, so a restart carries the latest (integrations.md).
+    ...appendRules([await profileForLaunch(), bashFree ? '' : ONE_COMMAND_RULE, rules].filter(Boolean).join('\n\n')),
     ...args,
   ]
   const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`
@@ -247,7 +252,7 @@ export async function start({ dir, args = [], env = {}, workspaceId = '', approv
     await fsp.rm(sdir, { recursive: true, force: true })
     return { ok: false, error: `Could not start the session unit: ${String(err?.stderr || err?.message || err).trim()}` }
   }
-  const rec = { id, dir: sdir, unit, cwd: dir, workspaceId, sessionId: '', startedAt: Date.now(), args: [...args], env: { ...env }, approvalTool, rules, ...(bashFree ? { bashFree: true } : {}), ...(container ? { container } : {}) }
+  const rec = { id, dir: sdir, unit, cwd: dir, workspaceId, sessionId: resume || '', startedAt: Date.now(), args: [...args], env: { ...env }, approvalTool, rules, ...(bashFree ? { bashFree: true } : {}), ...(container ? { container } : {}) }
   records.set(id, rec)
   await persist()
   return { ok: true, record: rec, target: id }
@@ -302,7 +307,7 @@ function without(args, flag) {
  * one. The old record is kept, marked, so a question standing against it is answered and the
  * registry still knows the unit name.
  */
-export async function restart(rec, { extraArgs = [], addArgs = [], container = null } = {}) {
+export async function restart(rec, { extraArgs = [], addArgs = [], dropArgs = [], container = null } = {}) {
   await load()
   if (!(await learnSessionId(rec))) return { ok: false, error: 'The session has not spoken yet; nothing to resume' }
   await systemctl('stop', rec.unit)
@@ -311,6 +316,8 @@ export async function restart(rec, { extraArgs = [], addArgs = [], container = n
   await persist()
   let args = without(without(rec.args || [], '--resume'), '--session-id')
   for (let i = 0; i < extraArgs.length; i += 2) if (extraArgs[i].startsWith('--')) args = without(args, extraArgs[i])
+  // Flags with a value that `extraArgs` stands in for under another name.
+  for (const flag of dropArgs) args = without(args, flag)
   // `addArgs` join what is there rather than replacing it: a second `--add-dir` for a repo added
   // since, beside the first repo's.
   args = [...args, ...extraArgs, ...addArgs, '--resume', rec.sessionId]
@@ -560,8 +567,13 @@ export async function streamRecords(sessionId, after = 0) {
   return { records: log.records.filter((x) => x.key > after).map((x) => x.r), offset: log.key, answered: log.answered }
 }
 
-/** The CLI's session id for a record, read off the stream's `init` line once it is there. */
-async function learnSessionId(rec) {
+/**
+ * The CLI's session id for a record, and its model, read off the stream's head. Exported for
+ * `setEffort`, which learns the model on the click rather than waiting for a sweep: a record
+ * the sweep stored an id for before the init line was written has none, and without this its
+ * effort could never be changed.
+ */
+export async function learnSessionId(rec) {
   if (rec.sessionId && rec.model) return rec.sessionId
   try {
     const fh = await fsp.open(path.join(rec.dir, 'out.jsonl'), 'r')
@@ -599,10 +611,18 @@ async function learnSessionId(rec) {
   return rec.sessionId || ''
 }
 
-/** Every record, with session ids learned where the stream has them. */
+/**
+ * Every record, with session ids learned where the stream has them. A record with an id and no
+ * model is read again, but only while its unit runs: hook lines carry the id before the init
+ * line is written, so one swept between them was left with an id and no model for good (effort
+ * then refused, "speak once first", forever). Only a live unit can still write an init line;
+ * the ended ones are not re-read, each time, for a line that will never come.
+ */
 export async function allRecords() {
   await load()
-  for (const rec of records.values()) if (!rec.sessionId) await learnSessionId(rec)
+  for (const rec of records.values()) {
+    if (!rec.sessionId || (!rec.model && (await isLive(rec)))) await learnSessionId(rec)
+  }
   return [...records.values()]
 }
 
@@ -782,10 +802,25 @@ async function fileBlock(file) {
 }
 
 /**
+ * What goes in front of a message the person sends while the session's turn runs (launchers.md
+ * *A message sent mid-turn*). The CLI hands such a message over inside the turn, as its current
+ * call returns, and a session read a question sent mid-turn and carried on without a word
+ * (2026-12-21). Sent only with those messages, never standing (check:tokens).
+ */
+export const MID_TURN_LEAD = "<system-reminder>Outpost sent this, not the person: they sent the message below while you were working. Reply to it in a line or two before your next tool call, then carry on.</system-reminder>"
+
+/**
+ * `MID_TURN_LEAD` when the session's hook record says its turn is running, else ''. A `Stop` held
+ * for agents still out (hooks.md `pendingStop`) reads running, but the turn has ended and the
+ * message starts the next one, where it is the prompt and needs no nudge.
+ */
+export const midTurnLead = (hook) => (hook?.status === 'running' && !hook.pendingStop ? MID_TURN_LEAD : '')
+
+/**
  * A prompt, as a user message with the text and any attached files as content blocks — the
  * stream takes an image or a document inline, which a paste into a pane could only approximate.
  */
-export async function sendPrompt(rec, text, { files = [], lead = '' } = {}) {
+export async function sendPrompt(rec, text, { files = [], lead = '', person = false } = {}) {
   if (!(await isAlive(rec))) return { ok: false, error: 'That session has ended' }
   // `lead` is a block before everything the person sent — setup's held note (workspaces.md) —
   // so the log draws it above their files, not between a file and their words.
@@ -810,7 +845,7 @@ export async function sendPrompt(rec, text, { files = [], lead = '' } = {}) {
   } catch (err) {
     return { ok: false, error: `Could not write to the session: ${err.message}` }
   }
-  await logSent(rec, streamAt, named)
+  await logSent(rec, streamAt, named, { person, lead: Boolean(lead) })
   return { ok: true }
 }
 
@@ -819,10 +854,72 @@ export async function sendPrompt(rec, text, { files = [], lead = '' } = {}) {
  * never echoes the person's side, and it is the only copy of the conversation when the transcript
  * is gone (`streamRecords`). `at` is the stream's size when the message went, which places it
  * between the stream's lines. A failure here never fails the send.
+ *
+ * `person` marks a message the person sent — the composer, New chat's first message — from one
+ * Outpost sent: a note, a wake, a handoff request, a routine's prompt. `personSaid` reads it.
  */
-async function logSent(rec, at, content) {
-  const line = { id: randomBytes(8).toString('hex'), at, ts: new Date().toISOString(), content }
+async function logSent(rec, at, content, { person = false, lead = false } = {}) {
+  const line = { id: randomBytes(8).toString('hex'), at, ts: new Date().toISOString(), content, ...(person ? { person: true } : {}), ...(lead ? { lead: true } : {}) }
   await fsp.appendFile(path.join(rec.dir, 'sent.jsonl'), JSON.stringify(line) + '\n').catch(() => {})
+}
+
+/**
+ * The person's own words, when the last thing sent into this chat's newest session was sent by
+ * the person; '' when it was Outpost's — a note or a wake since means the chat is no longer
+ * acting on what the person said. Their text only: the held note ahead of it (`lead`) and any
+ * file are not theirs to have typed. What a Home Assistant change is checked against
+ * (integrations-homeassistant.md). The log sits in the unit's folder, which no container mounts,
+ * so a chat in one cannot write itself a line.
+ */
+export async function personSaid(workspaceId) {
+  const rec = await latestForWorkspace(workspaceId)
+  if (!rec) return ''
+  const tail = await readTail(path.join(rec.dir, 'sent.jsonl'), SENT_TAIL).catch(() => '')
+  const last = tail.trimEnd().split('\n').pop()
+  let line
+  try {
+    line = JSON.parse(last)
+  } catch {
+    return ''
+  }
+  if (!line?.person || !Array.isArray(line.content)) return ''
+  // A turn the chat starts itself — a background task finishing, a wake-up — sends nothing, so
+  // the person's message stays last for hours. Once the turn it began has ended, it is not what
+  // the chat is acting on.
+  if (await turnEndedSince(rec, Number(line.at) || 0)) return ''
+  return line.content
+    .filter((b, i) => b?.type === 'text' && !(line.lead && i === 0))
+    .map((b) => String(b.text || ''))
+    .join('\n')
+}
+
+/** How much of `sent.jsonl`'s end is read for the last line: a long paste is tens of KB. */
+const SENT_TAIL = 512 * 1024
+
+/**
+ * Whether the stream has a turn's `result` after byte `at` — where it stood when a message was
+ * sent. Read line by line from there, so a long turn's megabytes are never held at once.
+ */
+async function turnEndedSince(rec, at) {
+  const file = path.join(rec.dir, 'out.jsonl')
+  const size = (await fsp.stat(file).catch(() => null))?.size || 0
+  if (size <= at) return false
+  const input = fs.createReadStream(file, { start: at, encoding: 'utf8' })
+  const lines = readline.createInterface({ input, crlfDelay: Infinity })
+  try {
+    for await (const l of lines) {
+      if (!l.slice(0, 200).includes('"type":"result"')) continue
+      try {
+        if (JSON.parse(l).type === 'result') return true
+      } catch {
+        /* a line being written */
+      }
+    }
+  } finally {
+    lines.close()
+    input.destroy()
+  }
+  return false
 }
 
 async function control(rec, request) {
@@ -857,6 +954,61 @@ export async function switchMode(workspaceId, mode) {
     ended++
   }
   return { ok: true, ended }
+}
+
+/** How long an aside is waited on before the person is told none came; the CLI itself gives up at ten minutes. */
+export const ASIDE_WAIT_MS = 3 * 60 * 1000
+const ASIDE_POLL_MS = 400
+
+/**
+ * An aside (launchers.md *Asides*): the CLI's `side_question` control request, what `/btw` is in
+ * a terminal. The CLI answers it beside the running turn, from the conversation so far and the
+ * call in flight, with no tools, and writes nothing to the transcript or the stream's deltas; the
+ * turn is not touched (read off CLI 2.1.322). `history` is earlier asides as `{ question,
+ * response }`, so a follow-up reads as one. The answer is the `control_response` with this
+ * request's id, read from the stream onwards of where it stood before the write.
+ */
+export async function sideQuestion(rec, question, history = [], { waitMs = ASIDE_WAIT_MS } = {}) {
+  if (!(await isAlive(rec))) return { ok: false, error: 'That session has ended' }
+  const id = randomBytes(6).toString('hex')
+  const file = path.join(rec.dir, 'out.jsonl')
+  let at = (await fsp.stat(file).catch(() => null))?.size || 0
+  try {
+    await writeLine(rec, { type: 'control_request', request_id: id, request: { subtype: 'side_question', question, ...(history.length ? { history } : {}) } })
+  } catch (err) {
+    return { ok: false, error: `Could not write to the session: ${err.message}` }
+  }
+  const until = Date.now() + waitMs
+  let carry = ''
+  for (;;) {
+    const read = await readFrom(file, at)
+    at += read.bytes
+    const lines = (carry + read.text).split('\n')
+    carry = lines.pop() || ''
+    for (const line of lines) {
+      const answered = sideAnswer(line, id)
+      if (answered) return answered
+    }
+    if (Date.now() >= until) return { ok: false, error: 'No answer came back in three minutes; ask again, or send it a message' }
+    if (!(await isLive(rec))) return { ok: false, error: 'The session ended before it answered' }
+    await new Promise((resolve) => setTimeout(resolve, ASIDE_POLL_MS))
+  }
+}
+
+/**
+ * A stream line as the answer to side question `id`: `{ ok, answer }` or `{ ok: false, error }`,
+ * or null for any other line. Most of a stream is token deltas, so only a control response naming
+ * the id is parsed. `synthetic` is the CLI's own stand-in when the model gave nothing usable
+ * ("No answer available for this side question"), said as no answer.
+ */
+export function sideAnswer(line, id) {
+  if (!line.includes('"control_response"') || !line.includes(id)) return null
+  const r = parseLine(line)?.response
+  if (r?.request_id !== id) return null
+  if (r.subtype !== 'success') return { ok: false, error: String(r.error || 'The session could not answer that') }
+  const answer = r.response?.response
+  if (typeof answer !== 'string' || !answer.trim() || r.response?.synthetic) return { ok: false, error: 'The session had no answer to that; ask it in a message instead' }
+  return { ok: true, answer }
 }
 
 export const interrupt = (rec) => control(rec, { subtype: 'interrupt' })
@@ -951,8 +1103,8 @@ let askSeq = 0
 /**
  * The tool name of a question Outpost itself puts to the person through a chat's approval bar,
  * rather than one the CLI asks: `input` is `{ question, yes, card? }`, the words to ask, the Yes
- * button's, and something for the page to draw above them. The first is a Jenkins job a chat
- * wants to start that its repo does not name yet; the second a routine a chat wants to make,
+ * button's, and something for the page to draw above them. The first is a start or stop of a
+ * Jenkins job whose level is `ask` (jenkins-levels.ts); the second a routine a chat wants to make,
  * change or delete, which brings a `card` (`kind: 'routine'`) so the person reads the routine
  * rather than its JSON (both mcp/index.mjs); the third the files a chat's publish would remove
  * from a dataset's source (`kind: 'files'`, workspaces/index.mjs), standing until answered —
@@ -979,8 +1131,17 @@ export const OUTPOST_ASK = 'outpost_question'
  * deletions, workspaces/index.mjs): no timeout, and it outlives the session's end and restart
  * (`denyAll`), since the person may reach the chat hours later. Answered on the bar like any
  * other, or taken back with `withdraw`. The caller holds the promise and acts on the answer.
+ *
+ * `signal` is the call's, aborted when its caller is gone: an interrupted turn cancels the call,
+ * an ended session hangs up (`handleMcp`). The card goes with it, and the answer is `withdrawn`
+ * even if a Yes landed in the same moment: nobody is left to hear what it did. A standing
+ * question takes no notice.
  */
-export function awaitApproval(workspaceId, { toolName, input, toolUseId, standing = false }) {
+export function awaitApproval(workspaceId, { toolName, input, toolUseId, standing = false, signal }) {
+  const gone = standing ? undefined : signal
+  const withdrawn = { behavior: 'deny', message: 'withdrawn' }
+  // Already hung up (the caller did slow work before asking): no card at all.
+  if (gone?.aborted) return Promise.resolve(withdrawn)
   const rec = recordSyncForWorkspace(workspaceId)
   const key = `${toolName}\u0000${JSON.stringify(input || {})}`
   if (rec && always.get(rec.id)?.has(key)) return Promise.resolve({ behavior: 'allow', updatedInput: input })
@@ -996,7 +1157,17 @@ export function awaitApproval(workspaceId, { toolName, input, toolUseId, standin
   // options in the input; the page draws them one at a time and the labels go back as the
   // tool's answers. Nothing about it is a permission, so it is kept apart from the start.
   const questions = toolName === 'AskUserQuestion' && Array.isArray(input?.questions) ? input.questions : null
-  return new Promise((resolve) => {
+  return new Promise((settle) => {
+    // This entry and no other: a repeat of the same `tool_use_id` has the same id.
+    const hungUp = () => {
+      if (!queueOf(workspaceId).includes(entry)) return
+      dropAsk(workspaceId, entry)
+      resolve(withdrawn)
+    }
+    const resolve = (decision) => {
+      gone?.removeEventListener('abort', hungUp)
+      settle(decision)
+    }
     const entry = {
       // `id` is what the page hands back with its answer, so a click meant for the request it
       // drew cannot land on the one that took its place at the head.
@@ -1024,7 +1195,8 @@ export function awaitApproval(workspaceId, { toolName, input, toolUseId, standin
       queue.push(entry)
     }
     pending.set(workspaceId, queue)
-  })
+    gone?.addEventListener('abort', hungUp, { once: true })
+  }).then((decision) => (gone?.aborted ? withdrawn : decision))
 }
 
 function recordSyncForWorkspace(workspaceId) {
@@ -1055,8 +1227,8 @@ export function describePrompt(rec) {
     }
   }
   const { toolName, input } = p.ask
-  // Outpost's own question: its words, a Yes in its words, and No — no "always", since what
-  // Yes does is already kept (it changes a setting, not this one call).
+  // Outpost's own question: its words, a Yes in its words, and No — no "always", since a
+  // yes is to this one change, or to this one start of a Jenkins job.
   if (toolName === OUTPOST_ASK) {
     return {
       asking: true,
@@ -1102,25 +1274,37 @@ function summarise(toolName, input) {
  * the click came from was drawn for something already answered. `more` in the answer is how
  * many still stand.
  */
-export function answer(workspaceId, what, { option, expect, id = '', message = '' } = {}) {
+export function answer(workspaceId, what, { option, expect, text, id = '', message = '' } = {}) {
   const p = queueOf(workspaceId)[0]
   if (!p) return { ok: false, error: 'Nothing is being asked' }
   if (id && String(id) !== p.ask.id) return { ok: false, error: 'The question has moved on; look again' }
   if (p.ask.kind === 'question' && what !== 'deny') {
     const q = p.ask.questions[p.ask.index]
-    const pick = q?.options?.[Number(option) - 1]
-    if (!pick) return { ok: false, error: 'That row is not one of the options being asked' }
+    // A written answer stands in for the rows, as the CLI's own "Other" does: the session
+    // reads the person's words as the answer to that question.
+    const written = typeof text === 'string' ? text.trim() : ''
+    const pick = written ? null : q?.options?.[Number(option) - 1]
+    if (!q || (!written && !pick)) return { ok: false, error: 'That row is not one of the options being asked' }
     // The label the page drew must still be the one at that row, or the question moved on.
-    if (expect && !String(expect).startsWith(String(pick.label || ''))) return { ok: false, error: 'The question has moved on; look again' }
-    p.ask.answers[q.question] = pick.label
+    if (pick && expect && !String(expect).startsWith(String(pick.label || ''))) return { ok: false, error: 'The question has moved on; look again' }
+    const chose = written || pick.label
+    p.ask.answers[q.question] = chose
     p.ask.index++
-    if (p.ask.index < p.ask.questions.length) return { ok: true, chose: pick.label, next: true }
+    if (p.ask.index < p.ask.questions.length) return { ok: true, chose, next: true }
     dropAsk(workspaceId, p)
     p.resolve({ behavior: 'allow', updatedInput: { ...p.ask.input, answers: p.ask.answers } })
-    return { ok: true, chose: pick.label, more: queueOf(workspaceId).length }
+    return { ok: true, chose, more: queueOf(workspaceId).length }
+  }
+  // Skipping a question is not refusing a tool: "Denied" read to the session as a permission
+  // it lacked, and it went looking for another way to ask (the owner, 2026-10-29).
+  if (p.ask.kind === 'question') {
+    dropAsk(workspaceId, p)
+    p.resolve({ behavior: 'deny', message: message || 'The person skipped this question without answering. Do not carry on with what it was for; stop and wait for their next message.' })
+    return { ok: true, chose: 'Skipped', more: queueOf(workspaceId).length }
   }
   dropAsk(workspaceId, p)
-  if (what === 'always') {
+  // Never of Outpost's own question: a yes to one start of a Jenkins job is not a yes to the next.
+  if (what === 'always' && p.ask.toolName !== OUTPOST_ASK) {
     const rec = recordSyncForWorkspace(workspaceId)
     if (rec) {
       if (!always.has(rec.id)) always.set(rec.id, new Set())

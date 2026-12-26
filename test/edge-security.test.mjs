@@ -206,6 +206,9 @@ test('the page is served with a CSP, no framing, nosniff and no referrer', async
   // this origin (server/lib/preview.mjs); nothing from another origin is framed or embedded.
   assert.match(csp, /frame-src blob: 'self'(;|$)/)
   assert.match(csp, /object-src blob:(;|$)/)
+  assert.match(csp, /base-uri 'none'(;|$)/)
+  // The one form that leaves the page makes a GitHub App; an injected one posts nowhere.
+  assert.match(csp, /form-action https:\/\/github\.com\/settings\/apps\/new(;|$)/)
   assert.equal(headers['x-frame-options'], 'DENY')
   assert.equal(headers['x-content-type-options'], 'nosniff')
   assert.equal(headers['referrer-policy'], 'no-referrer')

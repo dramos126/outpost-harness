@@ -8,7 +8,7 @@ import { exportSetup, importSetup } from '../../api.js'
 export const html = `
         <section class="group" id="g-setup">
           <h3>Export and import</h3>
-          <p class="lede">The catalogue and these settings export as one file and import on another Outpost. Secrets never do: they are named, not carried. After an import this says what the new machine still needs, and where each is entered; About this machine keeps the list.</p>
+          <p class="lede">The catalogue and these settings export as one file and import on another Outpost. Secrets never do: a typed one is named, not carried, and for one read from Infisical the file says only where it is. After an import this says what the new machine still needs, and where each is entered; About this machine keeps the list.</p>
           <div class="row"><button class="btn" data-setup="export">Export setup</button><label class="btn ghost">Import setup<input type="file" accept="application/json" hidden name="import" /></label></div>
           <div class="row lock-confirm" hidden><label class="sub grow"><span>This import changes a locked variable — your Outpost password to confirm</span><input class="input" name="lockPassword" type="password" autocomplete="current-password" /></label><button class="btn" data-setup="confirm">Import</button></div>
           <div class="state setup-state" data-state="off"></div>
@@ -52,7 +52,8 @@ export const methods = {
         lockPassword.value = ''
         this.onCatalogue(res.repos || [])
         this.setEnvironments(res.settings?.environments || [])
-        say(`Imported ${res.repos.length} repo${res.repos.length === 1 ? '' : 's'} and ${res.settings.environments.length} host${res.settings.environments.length === 1 ? '' : 's'}.`, 'on')
+        this.loadNotify()
+        say(`Imported ${res.repos.length} repo${res.repos.length === 1 ? '' : 's'} and ${res.settings.environments.length} host${res.settings.environments.length === 1 ? '' : 's'}.${res.warning ? ` ${res.warning}.` : ''}`, 'on')
         g.querySelector('.setup-missing').innerHTML = this.missingHtml(res.missing || [])
         this.checkMachine()
       } catch (err) {

@@ -29,6 +29,13 @@ function count(n) {
 const escape = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
+/**
+ * `label` (markup) as a link, or alone where the address is not a web one. A chat can write its own
+ * `workspace.json`, so nothing the roster takes from it is trusted to be what Outpost wrote there:
+ * a string is escaped, a number is `Number()`ed as it is drawn, an address comes through here.
+ */
+const webLink = (url, label) => (/^https?:\/\//i.test(url || '') ? `<a href="${escape(url)}" target="_blank" rel="noopener">${label}</a>` : label)
+
 function ago(ts) {
   if (!ts) return ''
   const s = Math.max(0, (Date.now() - ts) / 1000)
@@ -54,6 +61,17 @@ function since(ts) {
  */
 const line = (tone, label, value, cls = '') =>
   `<div class="line${cls ? ` ${cls}` : ''}" data-tone="${tone}"><span class="dot"></span><span class="key">${label}</span><span class="val">${value}</span></div>`
+
+/**
+ * A build's dot and word on its Build line. A build still going is orange: the work is not known
+ * safe until it is green. ABORTED and NOT_BUILT are grey: somebody stopped it, or the job found
+ * nothing of its own to build (integrations-ci.md *NOT_BUILT*) — neither is a fault or a wait.
+ */
+export function buildLook(result) {
+  const tone = { SUCCESS: 'ok', FAILURE: 'bad', UNSTABLE: 'bad', ABORTED: 'off', NOT_BUILT: 'off' }[result] || 'warn'
+  const word = { QUEUED: 'queued', RUNNING: 'running', WAITING: 'waiting for a build', NOT_BUILT: 'not built' }[result] || escape(String(result).toLowerCase())
+  return { tone, word }
+}
 
 /** A status pill on a checkout's card: green when settled, orange when work is not safe yet. */
 const pill = (tone, text) => `<span class="pill" data-tone="${tone}">${text}</span>`
@@ -189,16 +207,16 @@ export class WorkspacePanel {
       }
       if (p.clash) {
         const why = p.reserved ? "is Outpost's own and is never published — give it" : "clashes with another repo's — give one"
-        parts.push(line('warn', 'Port', `<span class="why">${escape(p.label)} · port ${p.internal} ${why} a different port in Settings › Repos</span>`, 'port'))
+        parts.push(line('warn', 'Port', `<span class="why">${escape(p.label)} · port ${Number(p.internal)} ${why} a different port in Settings › Repos</span>`, 'port'))
         continue
       }
       const live = this.portStatus[p.host]
-      const href = `http://${host}:${p.host}`
+      const at = `${host}:${Number(p.host)}`
       parts.push(
         line(
           live ? 'ok' : 'off',
           'Port',
-          `<b>${escape(p.label)}</b> <span class="why mono">${p.internal} → <a href="${escape(href)}" target="_blank" rel="noopener">${escape(host)}:${p.host}</a></span> ` +
+          `<b>${escape(p.label)}</b> <span class="why mono">${Number(p.internal)} → ${webLink(`http://${at}`, escape(at))}</span> ` +
             `<span class="why">${live ? 'listening' : 'nothing yet'}</span>`,
           `port${live ? '' : ' idle'}`
         )
@@ -390,18 +408,19 @@ export class WorkspacePanel {
             (r.branch && !r.oneOff && g && g.exists && (g.ahead || !g.pushed) && g.clean
               ? `<div class="row wrap">` +
                 (!g.pushed ? `<button class="btn sm" data-act="push" data-repo="${escape(r.id)}">Push branch</button>` : '') +
-                ['push', 'pr']
+                // A repo set to `pr` has the one Finish (workspaces-git.md).
+                (r.prOnly ? ['pr'] : ['push', 'pr'])
                   .sort((a) => (a === (r.finish || 'push') ? -1 : 1))
                   .map((mode) => {
                     const armed = this.armedFinish === `${r.id}:${mode}`
                     const label = mode === 'push' ? `Merge ${escape(r.base)} in and push to it` : 'Open a pull request'
                     const armedLabel = mode === 'push' ? `Push ${escape(r.branch)} to ${escape(r.base)}?` : `Open the PR?`
-                    return `<button class="btn sm${mode === (r.finish || 'push') ? '' : ' ghost'}${armed ? ' danger' : ''}" data-act="finish" data-repo="${escape(r.id)}" data-mode="${mode}">${armed ? armedLabel : label}</button>`
+                    return `<button class="btn sm${r.prOnly || mode === (r.finish || 'push') ? '' : ' ghost'}${armed ? ' danger' : ''}" data-act="finish" data-repo="${escape(r.id)}" data-mode="${mode}">${armed ? armedLabel : label}</button>`
                   })
                   .join('') +
                 `</div>`
               : '') +
-            (r.pr ? `<div class="why">PR <a href="${escape(r.pr.url)}" target="_blank" rel="noopener">#${r.pr.number}</a></div>` : '') +
+            (r.pr ? `<div class="why">PR ${webLink(r.pr.url, `#${Number(r.pr.number)}`)}</div>` : '') +
             `</div>`
         )
       }
@@ -414,11 +433,9 @@ export class WorkspacePanel {
     if (ws.builds?.length) {
       const shown = this.allBuilds ? ws.builds : ws.builds.slice(0, BUILDS_FOLDED)
       for (const b of shown) {
-        // A build still going is orange: the work is not known safe until it is green.
-        const tone = { SUCCESS: 'ok', FAILURE: 'bad', UNSTABLE: 'bad', ABORTED: 'off' }[b.result] || 'warn'
-        const what = b.job ? `${escape(b.job)}${b.number ? ` #${b.number}` : ''}` : `a build of <span class="mono">${escape(b.commit.slice(0, 7))}</span>`
-        const word = { QUEUED: 'queued', RUNNING: 'running', WAITING: 'waiting for a build' }[b.result] || escape(b.result.toLowerCase())
-        const link = b.url ? `<a href="${escape(b.url)}" target="_blank" rel="noopener">${what}</a>` : what
+        const { tone, word } = buildLook(b.result)
+        const what = b.job ? `${escape(b.job)}${b.number ? ` #${Number(b.number)}` : ''}` : `a build of <span class="mono">${escape(b.commit.slice(0, 7))}</span>`
+        const link = webLink(b.url, what)
         parts.push(
           line(
             tone,

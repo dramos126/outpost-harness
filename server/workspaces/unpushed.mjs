@@ -3,7 +3,8 @@
  * workspaces-git.md *Unpushed work*).
  *
  * A repo is unpushed when its checkout has uncommitted changes, or commits the remote does not
- * have: past `origin/<branch>` once the branch was pushed, else past `origin/<base>`. Each
+ * have: past `origin/<branch>` once the branch was pushed, else past `origin/<base>`, and on no other
+ * branch of the remote either (`landed`). Each
  * workspace keeps `repo id -> dirtySince`: set when a check first finds the repo unpushed, back
  * to null the moment one finds it clean. The chip lights once `dirtySince` is `UNPUSHED_AFTER_MS`
  * old, worked out at each roster rather than stored, so it turns on with no timer of its own.
@@ -24,7 +25,7 @@ import { fileURLToPath } from 'node:url'
 import { readJsonFile } from '../lib/fsutil.mjs'
 import { hookEvents } from '../state/hooks.mjs'
 import { worktreeStatus } from './git.mjs'
-import { workspaceById, workspaceForSession, workspaceManifests } from './index.mjs'
+import { landed, workspaceById, workspaceForSession, workspaceManifests } from './index.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DATA_DIR = process.env.OUTPOST_DATA || path.join(here, '..', '..', 'data')
@@ -95,7 +96,7 @@ async function checkNow(m) {
     const was = before[entry.id] ?? null
     try {
       const s = await worktreeStatus(entry.path, entry.base, entry.branch, { strict: true })
-      after[entry.id] = !s.clean || !s.pushed ? (was ?? at) : null
+      after[entry.id] = !s.clean || !(await landed(entry, s)) ? (was ?? at) : null
     } catch {
       if (entry.id in before) after[entry.id] = was
     }

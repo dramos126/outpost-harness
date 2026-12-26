@@ -16,6 +16,14 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-hooks-'))
 const TOKEN = 'hooks-test-token'
 // The in-process imports below (the hook store, the MCP gate) keep their state here too.
 process.env.OUTPOST_DATA = path.join(tmp, 'unit-data')
+// A session Outpost started, in the server's registry: the hook's answer refuses its foreground
+// waits (launchers.md *A wait in the foreground is refused*), and nobody else's.
+const OWNED = '7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f'
+fs.mkdirSync(path.join(tmp, 'data'), { recursive: true })
+fs.writeFileSync(
+  path.join(tmp, 'data', 'structured.json'),
+  JSON.stringify({ version: 1, sessions: { w1: { id: 'w1', dir: path.join(tmp, 'sessions', 'w1'), unit: 'outpost-session-hooks-test-w1', workspaceId: 'w1', sessionId: OWNED, model: 'opus', startedAt: 1 } } })
+)
 
 /** This machine's first non-loopback IPv4 address: a request to it arrives from it, not from loopback. */
 const lanAddress = Object.values(os.networkInterfaces())
@@ -102,6 +110,22 @@ test('a hook from loopback is taken with no token, as every installed hook sends
   const r = await post('/api/hook', hook())
   assert.equal(r.status, 200)
   assert.equal(r.json.ok, true)
+})
+
+test("the answer to a foreground wait refuses it for Outpost's session, and for no other", async () => {
+  const wait = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'end=$(( $(date +%s) + 570 )); until [ $(date +%s) -ge $end ]; do sleep 10; done' } }
+  const ours = await post('/api/hook', hook({ ...wait, session_id: OWNED }))
+  assert.equal(ours.status, 200)
+  assert.equal(ours.json.ok, true)
+  assert.equal(ours.json.hookSpecificOutput?.permissionDecision, 'deny')
+  assert.match(ours.json.hookSpecificOutput?.permissionDecisionReason || '', /End your turn instead/)
+  // A session run by hand reports here too (hooks are per user): its wait is its own business.
+  const theirs = await post('/api/hook', hook(wait))
+  assert.equal(theirs.json.ok, true)
+  assert.equal(theirs.json.hookSpecificOutput, undefined)
+  // And Outpost's own session's real work is answered as ever.
+  const work = await post('/api/hook', hook({ ...wait, session_id: OWNED, tool_input: { command: 'npm test' } }))
+  assert.deepEqual(Object.keys(work.json).sort(), ['ok', 'status'])
 })
 
 test('a hook from the LAN is refused even with a loopback Host', { skip: !lanAddress && 'no LAN address here' }, async () => {

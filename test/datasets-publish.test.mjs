@@ -104,20 +104,20 @@ test('the seed keeps only what this chat has seen, so a file that never reached 
   const t2 = '2026/10/17 09:00:00'
   const at2 = new Date(2026, 9, 17, 9, 0, 0).getTime()
   const at1 = new Date(2026, 9, 16, 9, 0, 0).getTime()
-  const seed = { 'research/a': { size: 1, mtime: t1 }, 'runs/gone': { size: 1, mtime: t1 }, 'runs/edited': { size: 1, mtime: t1 }, 'old/removed': { size: 1, mtime: t1 }, 'scout/index': { size: 1, mtime: t1 } }
-  // A narrow publish of research/: scout/ gained a run outside it, never pulled; runs/edited
-  // was deleted here and changed there since; scout/index changed there, the copy still the old.
-  const source = { 'research/a': { size: 2, mtime: t2 }, 'research/sent': { size: 1, mtime: t2 }, 'runs/gone': { size: 1, mtime: t1 }, 'runs/edited': { size: 3, mtime: t2 }, 'scout/run': { size: 1, mtime: t2 }, 'scout/index': { size: 2, mtime: t2 } }
-  const localStats = { 'research/a': { size: 2, mtimeMs: at2 }, 'research/sent': { size: 1, mtimeMs: at2 }, 'scout/index': { size: 1, mtimeMs: at1 } }
+  const seed = { 'notes/a': { size: 1, mtime: t1 }, 'runs/gone': { size: 1, mtime: t1 }, 'runs/edited': { size: 1, mtime: t1 }, 'old/removed': { size: 1, mtime: t1 }, 'reports/index': { size: 1, mtime: t1 } }
+  // A narrow publish of notes/: reports/ gained a run outside it, never pulled; runs/edited
+  // was deleted here and changed there since; reports/index changed there, the copy still the old.
+  const source = { 'notes/a': { size: 2, mtime: t2 }, 'notes/sent': { size: 1, mtime: t2 }, 'runs/gone': { size: 1, mtime: t1 }, 'runs/edited': { size: 3, mtime: t2 }, 'reports/run': { size: 1, mtime: t2 }, 'reports/index': { size: 2, mtime: t2 } }
+  const localStats = { 'notes/a': { size: 2, mtimeMs: at2 }, 'notes/sent': { size: 1, mtimeMs: at2 }, 'reports/index': { size: 1, mtimeMs: at1 } }
   const files = seenSeed({ seed, source, localStats })
-  assert.deepEqual(files, { 'research/a': { size: 2, mtime: t2 }, 'research/sent': { size: 1, mtime: t2 }, 'runs/gone': { size: 1, mtime: t1 }, 'runs/edited': { size: 1, mtime: t1 }, 'scout/index': { size: 1, mtime: t1 } })
+  assert.deepEqual(files, { 'notes/a': { size: 2, mtime: t2 }, 'notes/sent': { size: 1, mtime: t2 }, 'runs/gone': { size: 1, mtime: t1 }, 'runs/edited': { size: 1, mtime: t1 }, 'reports/index': { size: 1, mtime: t1 } })
   // Next time: the run is pulled, the deletion is still this chat's, the edit there a conflict,
   // and the stale index behind.
   const plan = planDeletes({ seed: files, source, local: Object.keys(localStats), localStats })
-  assert.deepEqual(plan.fresh, ['scout/run'])
+  assert.deepEqual(plan.fresh, ['reports/run'])
   assert.deepEqual(plan.candidates, ['runs/gone'])
   assert.deepEqual(plan.conflicts, ['runs/edited'])
-  assert.deepEqual(plan.behind, ['scout/index'])
+  assert.deepEqual(plan.behind, ['reports/index'])
   assert.deepEqual(plan.clashes, [])
 })
 
@@ -155,7 +155,7 @@ test('a file on both sides is pulled when changed there only, sent when changed 
 })
 
 test('a clash is excluded from the send by its exact path, wildcards escaped', () => {
-  assert.equal(excludeRule('scout/families.json'), '/scout/families.json')
+  assert.equal(excludeRule('reports/groups.json'), '/reports/groups.json')
   assert.equal(excludeRule('runs/a [b]*.json'), '/runs/a \\[b]\\*.json')
   assert.equal(excludeRule('odd\\name'), '/odd\\name')
 })

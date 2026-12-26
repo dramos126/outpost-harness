@@ -26,7 +26,7 @@ const escape = (s) => String(s).replace(/[&<>"']/g, (c) => ESCAPES[c])
 /** Links are drawn only for schemes that can do nothing but navigate. */
 const safeHref = (url) => (/^(https?:\/\/|mailto:)/i.test(url) ? url : null)
 
-const link = (href, label) => `<a href="${href}" target="_blank" rel="noreferrer noopener">${label}</a>`
+const linkOpen = (href) => `<a href="${href}" target="_blank" rel="noreferrer noopener">`
 
 /**
  * A file path the session wrote in prose, as a button that opens it in the Files section
@@ -51,23 +51,27 @@ const OPENS_BLOCK = /^\s{0,3}(#{1,6}\s|>|```|~~~|([-*+]|\d{1,9}[.)])\s)/
  * The spans inside one block of text.
  *
  * Code spans come out first and go back in last: every other rule here would happily format
- * the code inside them, and `**` in a shell command is not emphasis.
+ * the code inside them, and `**` in a shell command is not emphasis. A link's opening tag is
+ * held back the same way, because the rules after it read the whole string: the bare-URL rule
+ * found `(https://…` inside an `href` already written, and its own quotes there let the rest of
+ * the address become attributes — a `style` that laid the link over the page.
  */
 const inline = (text) => {
-  const spans = []
-  let s = escape(text)
-  s = s.replace(/(`+)([\s\S]*?)\1(?!`)/g, (whole, ticks, body) => {
-    if (!body.trim()) return whole
-    // The placeholder is a NUL sentinel, because it has to be something the prose around it
-    // cannot contain: a readable marker like ` 3 ` gets put back over the first bare 3 in the
-    // sentence instead of over the code span it stood for.
-    spans.push(`<code>${pathLinks(body.replace(/^ | $/g, ''))}</code>`)
-    return `\u0000${spans.length - 1}\u0000`
-  })
+  // The placeholder is a NUL sentinel, because it has to be something the prose around it
+  // cannot contain: a readable marker like ` 3 ` gets put back over the first bare 3 in the
+  // sentence instead of over the code span it stood for. So a NUL the text brings is replaced.
+  const held = []
+  const hold = (html) => `\u0000${held.push(html) - 1}\u0000`
+  /** An address with a placeholder in it is refused: what comes back there is markup, in an `href`. */
+  const link = (href, label) => (href.includes('\u0000') ? null : `${hold(linkOpen(href))}${label}</a>`)
+  let s = escape(text).replace(/\u0000/g, '\uFFFD')
+  s = s.replace(/(`+)([\s\S]*?)\1(?!`)/g, (whole, ticks, body) =>
+    body.trim() ? hold(`<code>${pathLinks(body.replace(/^ | $/g, ''))}</code>`) : whole
+  )
   s = pathLinks(s)
   s = s.replace(/\[([^\]\n]*)\]\(([^)\s]+)(?:\s+&quot;[^)]*&quot;)?\)/g, (whole, label, href) => {
     const safe = safeHref(href)
-    if (safe) return link(safe, label || safe)
+    if (safe) return link(safe, label || safe) ?? whole
     const p = asPath(href)
     return p ? pathButton(p, label || p) : whole
   })
@@ -76,7 +80,8 @@ const inline = (text) => {
   s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>()]+)/g, (whole, before, url) => {
     const trail = url.match(/[.,;:!?]+$/)?.[0] || ''
     const bare = url.slice(0, url.length - trail.length)
-    return `${before}${link(bare, bare)}${trail}`
+    const a = link(bare, bare)
+    return a ? `${before}${a}${trail}` : whole
   })
   s = s.replace(/\*\*(?!\s)([\s\S]+?)\*\*/g, '<strong>$1</strong>')
   s = s.replace(/(^|\W)__(?!\s)([^_]+)__(?!\w)/g, '$1<strong>$2</strong>')
@@ -84,7 +89,7 @@ const inline = (text) => {
   // `_` only between word boundaries: `some_long_name` is an identifier, not emphasis.
   s = s.replace(/(^|[\s(])_(?!\s)([^_\n]+)_(?![\w_])/g, '$1<em>$2</em>')
   s = s.replace(/~~(?!\s)([^~]+)~~/g, '<del>$1</del>')
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => spans[Number(i)])
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => held[Number(i)])
 }
 
 /** Where the text of a list item starts, so its continuation lines can be dedented to it. */

@@ -35,11 +35,14 @@ const marked = []
 let heads = {}
 let manifests = {}
 let pendingDeletes = {}
+let refuseStart = ''
 mock.module('../server/notify/index.mjs', { namedExports: { notify: (e) => (sent.push(e), Promise.resolve({ ok: true })) } })
-mock.module('../server/workspaces/catalogue.mjs', { namedExports: { CONFIG_DIR: CONFIG } })
+const verdicts = []
+mock.module('../server/workspaces/catalogue.mjs', { namedExports: { CONFIG_DIR: CONFIG, setWalkVerdict: async (id, walk) => (verdicts.push({ id, ...walk }), id !== 'gone') } })
 mock.module('../server/workspaces/index.mjs', {
   namedExports: {
     createWorkspace: async (spec) => {
+      if (refuseStart) throw new Error(refuseStart)
       created.push(spec)
       const m = { id: `w${created.length}`, routine: spec.routine }
       manifests[m.id] = m
@@ -174,6 +177,126 @@ test('Run now: a quiet gate ends the run as nothing with no session; skipGate st
   assert.deepEqual(runs.map((x) => x.runId), [forced.runId, quiet.runId, first.runId])
 })
 
+test('a routine made to read Monarch hands its run the flag; anything but true is not the flag', async () => {
+  const reads = await saveRoutine({ name: 'Budget', triggers: [{ cron: '0 9 * * 6', tz: 'UTC' }], prompt: 'check the budget', readsMonarch: true })
+  assert.equal(reads.readsMonarch, true)
+  const run = await runNow(reads.id)
+  assert.deepEqual(created.at(-1).routine, { id: reads.id, name: 'Budget', runId: run.runId, readsMonarch: true })
+
+  const said = await saveRoutine({ name: 'Not quite', triggers: [{ cron: '0 9 * * 6', tz: 'UTC' }], prompt: 'p', readsMonarch: 'yes' })
+  assert.equal('readsMonarch' in said, false)
+  const other = await runNow(said.id)
+  assert.equal('readsMonarch' in created.at(-1).routine, false, `run ${other.runId}`)
+})
+
+test('a routine whose chat may change Monarch hands its run the flag; anything but true is not the flag', async () => {
+  const fixes = await saveRoutine({ name: 'Fixes', triggers: [{ cron: '0 9 * * 6', tz: 'UTC' }], prompt: 'check the budget', readsMonarch: true, changesMonarchInChat: true })
+  assert.equal(fixes.changesMonarchInChat, true)
+  const run = await runNow(fixes.id)
+  assert.deepEqual(created.at(-1).routine, { id: fixes.id, name: 'Fixes', runId: run.runId, readsMonarch: true, changesMonarchInChat: true })
+
+  const said = await saveRoutine({ name: 'Not quite either', triggers: [{ cron: '0 9 * * 6', tz: 'UTC' }], prompt: 'p', changesMonarchInChat: 1 })
+  assert.equal('changesMonarchInChat' in said, false)
+  await runNow(said.id)
+  assert.equal('changesMonarchInChat' in created.at(-1).routine, false)
+})
+
+// ── the walk test ──
+
+test('a routine that still says walkTest is refused in words, and its file is never run', async () => {
+  const old = { name: 'Old walk', triggers: [{ kind: 'call', name: 'walk-test-docs' }], repos: [{ id: 'docs' }], prompt: 'walk', walkTest: true }
+  await assert.rejects(saveRoutine(old), /"walkTest" is no longer a routine option/)
+
+  const file = path.join(CONFIG, 'routines', 'deadbeef.json')
+  fs.writeFileSync(file, JSON.stringify(old))
+  const before = created.length
+  assert.ok(!(await listRoutines()).some((r) => r.id === 'deadbeef'))
+  await assert.rejects(runNow('deadbeef'), /No such routine/)
+  assert.equal(created.length, before)
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(old), 'left as it was')
+  fs.unlinkSync(file)
+})
+
+const ASKED = { given: [{ key: 'issue:4', task: 'fix a bug' }], areas: false, skip: [], want: 1 }
+const walked = (more) => JSON.stringify([{ id: '1', task: 'fix a bug', doc: 'docs/routines.md', expected: 'the runner', found: 'routines.mjs', reads: 2, hit: true, ...more }])
+
+test('a walk’s report is kept on its run and decides no verdict here; no ending of one is a chat or a message', async () => {
+  const walk = async (ending) => {
+    sends = []
+    verdicts.length = 0
+    return settle({ done: true }, { walk: 'docs', ...(ending ? { ending } : {}) })
+  }
+  /** Hidden, its session ended, nobody told, the repo's last verdict as it was. */
+  const quiet = ({ mark }) => {
+    assert.equal(mark.routine.promoted, undefined)
+    assert.deepEqual(endedSessions, ['w9'])
+    assert.deepEqual(sent, [])
+    assert.deepEqual(verdicts, [])
+  }
+
+  const passed = await walk({ outcome: 'done', text: walked() })
+  assert.equal(passed.run.outcome, 'done')
+  assert.deepEqual(passed.run.report.map((t) => [t.key, t.hit]), [['issue:4', true]])
+  quiet(passed)
+
+  // Ended `done` as asked: a miss is still `needs-you` in the log.
+  const failed = await walk({ outcome: 'done', text: walked({ reads: 3 }) })
+  assert.deepEqual([failed.run.outcome, failed.run.report[0].hit, failed.mark.routine.outcome], ['needs-you', false, 'needs-you'])
+  quiet(failed)
+
+  for (const ending of [{ outcome: 'done', text: 'pass' }, { outcome: 'nothing', text: '' }]) {
+    const none = await walk(ending)
+    assert.deepEqual([none.run.outcome, none.run.reason, none.run.report], ['needs-you', 'no-verdict', undefined])
+    assert.match(none.run.text, /no walk-test verdict/)
+    quiet(none)
+  }
+  for (const ending of [{ outcome: 'needs-you', text: walked() }, undefined]) {
+    const none = await walk(ending)
+    assert.deepEqual([none.run.outcome, none.run.report], ['needs-you', undefined])
+    quiet(none)
+  }
+  // A stall or an error is a walk with no verdict too.
+  for (const [more, reason] of [[{ stalled: true }, 'stalled'], [{ hasError: true }, 'error']]) {
+    const broke = await settle(more, { walk: 'docs' })
+    assert.deepEqual([broke.run.outcome, broke.run.reason], ['failed', reason])
+    quiet(broke)
+  }
+})
+
+test('a verdict the walk job decided is kept on its repo and logged; a repo gone from the catalogue costs the record alone', async () => {
+  verdicts.length = 0
+  const verdict = { verdict: 'pass', at: new Date(1_000_000).toISOString(), commit: 'a'.repeat(40) }
+  await routines.keepWalkVerdict({ id: 'docs' }, verdict)
+  assert.deepEqual(verdicts, [{ id: 'docs', ...verdict }])
+  await routines.keepWalkVerdict({ id: 'gone' }, verdict)
+  await flushRoutineWrites()
+  const lines = fs.readFileSync(routines.LOG_FILE, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.event.startsWith('walk'))
+  assert.deepEqual(lines.map((l) => [l.event, l.repo]), [['walk', 'docs'], ['walk-error', 'gone']])
+})
+
+test('a walk that never got going is told to nobody: no workspace, a failed preparation, no session', async () => {
+  sent.length = 0
+  refuseStart = 'no room'
+  try {
+    const run = await routines.startWalkRun({ id: 'docs', name: 'Docs' }, { message: 'walk', ending: 'end', model: 'haiku', reason: 'due', by: 'job' })
+    assert.deepEqual([run.outcome, run.reason, run.text], ['failed', 'preparation', 'no room'])
+  } finally {
+    refuseStart = ''
+  }
+  assert.deepEqual(sent, [])
+
+  for (const [status, reason] of [['failed', 'preparation'], ['ready', 'no-session']]) {
+    marked.length = 0
+    const run = { runId: 'rrrr0002', at: 1_000_000, workspaceId: 'w9', walk: 'docs', job: true, outcome: 'running', steps: [] }
+    const ws = { id: 'w9', status, error: 'setup broke', routine: { id: routines.WALK_ID, name: 'Walk test', runId: 'rrrr0002', walkTest: true } }
+    await settleRuns({ runs: { [routines.WALK_ID]: [run] } }, [], [ws], [])
+    assert.deepEqual([run.outcome, run.reason], ['failed', reason])
+    assert.ok(run.text, reason)
+    assert.equal(marked[0].routine.promoted, undefined)
+    assert.deepEqual(sent, [])
+  }
+})
+
 // ── a run's steps, its tools and its ending ──
 
 test('routine_step and tool calls go to the execution log; inputs only, and cut', async () => {
@@ -200,11 +323,11 @@ test('routine_step and tool calls go to the execution log; inputs only, and cut'
 })
 
 /** Settle one running run whose thread is `thread`, with `ending` as what it called routine_end with. */
-async function settle(thread, { ending, legacy = false } = {}) {
+async function settle(thread, { ending, legacy = false, walk = '' } = {}) {
   sent.length = 0
   marked.length = 0
   endedSessions.length = 0
-  const run = { runId: 'rrrr0001', at: 1_000_000, workspaceId: 'w9', outcome: 'running', steps: [], ...(legacy ? { legacy } : {}), ...(ending ? { ending } : {}) }
+  const run = { runId: 'rrrr0001', at: 1_000_000, workspaceId: 'w9', outcome: 'running', steps: [], ...(legacy ? { legacy } : {}), ...(walk ? { walk, job: true, asked: ASKED } : {}), ...(ending ? { ending } : {}) }
   const ws = { id: 'w9', status: 'ready', routine: { id: 'dddd0004', name: 'Docs', runId: 'rrrr0001' } }
   await settleRuns({ runs: { dddd0004: [run] } }, [{ id: 'dddd0004', name: 'Docs' }], [ws], thread ? [{ workspace: { id: 'w9' }, title: 'run', ...thread }] : [])
   return { run, mark: marked[0] }
