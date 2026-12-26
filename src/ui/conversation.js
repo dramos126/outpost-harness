@@ -28,6 +28,7 @@ import {
   sendPrompt,
   respondPrompt,
   pickOption,
+  writeAnswer,
   interruptThread,
   restartThread,
   resumeThread,
@@ -43,12 +44,15 @@ import {
   fetchHandoff,
   goAway,
   comeBack,
+  askAside,
+  fetchAsides,
 } from '../api.js'
 import { FlowView, stepNode } from './flow.js'
 import { diffLines } from './diff.js'
 import { modelLabel, currentModelIndex } from './models.js'
 import { copyString, renderMarkdown } from './markdown.js'
 import { ICON, isPhone } from './shell.js'
+import { autoImplementOffer } from './settings/catalogue.js'
 import { localizeResets, when } from './when.js'
 import { DEFINING_PLACEHOLDER, definingWords } from '../state/threads.js'
 import { HANDOFF_LEAD, HANDOFF_TRIGGER, cutHandoff, handoffChoice, handoffSections, handoffState, handoffWaits } from '../state/handoff.js'
@@ -81,6 +85,16 @@ const PASTE_LINES = 8
 const PASTE_CHARS = 600
 /** The top of an empty log: the one-line note, then the way to earlier pages, which go under it. */
 const LOG_HEAD = '<div class="note" hidden></div><button type="button" class="more" hidden></button>'
+
+/** How often a chat that is moving reads its asides again (`loadAsides`): one asked from another device shows within it. */
+const ASIDES_EVERY_MS = 15_000
+
+/** An item's time as epoch ms, whichever way the harness gave it: what a row carries as `data-ts` for an aside to find its place by. */
+const tsOf = (ts) => (typeof ts === 'number' ? ts : Date.parse(ts)) || 0
+const stampTs = (el, ts) => {
+  const t = tsOf(ts)
+  if (t) el.dataset.ts = String(t)
+}
 
 /** A coarse pointer and no hover: a phone or a tablet, where Enter should not send. */
 const TOUCH = typeof matchMedia === 'function' && matchMedia('(pointer: coarse) and (hover: none)').matches
@@ -144,7 +158,7 @@ const retryTag = (retry) => {
 
 const CARD_TITLE = { create: 'New routine', update: 'Change to a routine', delete: 'Delete this routine?' }
 
-/** A next run in the viewer's own zone: "Mon 6 Oct, 4:15 PM", in the browser's locale. */
+/** A next run in the viewer's own zone: "Mon 6 Oct, 9:00 AM", in the browser's locale. */
 const RUN_AT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
 
 /**
@@ -422,6 +436,11 @@ export class Conversation {
     this.onEditRepo = onEditRepo || (() => {})
     // The `/registerRepo` card's scan, for the thread it was typed in: { threadId, said, scan }.
     this.registering = null
+    // Asides (`paintAsides`): thread id -> its asides as last read, plus any still being asked
+    // from this page; the log's card per aside id; when the open chat's were last read.
+    this.asides = new Map()
+    this.asideEls = new Map()
+    this.asidesAt = 0
     // When the context bar calls a context large. The machine's setting, not the thread's, so a
     // change of chat keeps it; null until the first roster, and then no colour is drawn.
     this.limits = null
@@ -539,6 +558,11 @@ export class Conversation {
           <button class="btn" data-answer="deny">Deny</button>
         </div>
         <div class="opts" hidden></div>
+        <form class="other" hidden>
+          <input type="text" name="text" maxlength="4000" placeholder="Or write your own answer…" aria-label="Your own answer" autocomplete="off">
+          <button type="submit" class="btn primary">Answer</button>
+          <button type="button" class="btn" data-answer="deny" title="Answer nothing; the session stops and waits for your next message">Skip</button>
+        </form>
       </div>
       <div class="register" hidden></div>
       <div class="nocomposer" hidden></div>
@@ -548,6 +572,7 @@ export class Conversation {
         <div class="row">
           <button class="btn icon" type="button" id="btn-attach" title="Attach an image, PDF or text file — or paste or drop one" aria-label="Attach a file">${ICON.clip}</button>
           <textarea rows="1" placeholder="Message this session…"></textarea>
+          <button class="btn aside-btn" type="button" title="Ask aside: answered now from what the session knows, without interrupting it. It gets the answer with your next message. Or type /btw" hidden>Ask aside</button>
           <button class="btn primary icon send" type="submit" title="Send (Enter)" aria-label="Send">${ICON.send}</button>
         </div>
         <input type="file" multiple hidden />
@@ -645,20 +670,30 @@ export class Conversation {
     }).observe(this.log)
 
     // The option buttons are rebuilt every time the question changes, so their clicks are
-    // delegated; the three permission buttons are in the markup and bound once below.
+    // delegated; the permission buttons and a question's Skip are in the markup and bound once below.
     this.$('.opts').addEventListener('click', (e) => {
       const b = e.target.closest('[data-option]')
       if (b) this.pick(b.dataset.option, b.dataset.expect || '')
     })
-    for (const b of this.el.querySelectorAll('.ask button')) {
+    for (const b of this.el.querySelectorAll('.ask [data-answer]')) {
       b.addEventListener('click', () => this.answer(b.dataset.answer))
     }
+    this.$('.ask .other').addEventListener('submit', (e) => {
+      e.preventDefault()
+      const text = e.target.elements.text.value.trim()
+      if (text) this.pick('', '', text)
+    })
 
     const form = this.$('.composer')
     const box = form.querySelector('textarea')
     form.addEventListener('submit', (e) => {
       e.preventDefault()
       this.send()
+    })
+    form.querySelector('.aside-btn').addEventListener('click', () => {
+      const box = form.querySelector('textarea')
+      if (!box.value.trim()) return this.onToast('Type the question first, then Ask aside', 'err')
+      this.askAside(box.value)
     })
     // Stop is the strip's, beside the working state, not the composer's: beside Send on a phone
     // the two were adjacent taps, and a message can still be queued while a turn runs.
@@ -775,7 +810,8 @@ export class Conversation {
       if (b.dataset.reg === 'add') this.register()
       else if (b.dataset.reg === 'update') this.applyRescanCard()
       else if (b.dataset.reg === 'edit') {
-        const draft = this.registering?.scan.repo
+        // The card's tick goes to the form with it, and nothing the entry itself says of it.
+        const draft = this.registering?.scan.repo && { ...this.registering.scan.repo, autoImplement: this.autoTicked() }
         this.clearRegister()
         if (draft) this.onEditRepo(draft)
       } else this.clearRegister()
@@ -881,6 +917,7 @@ export class Conversation {
       this.note({ loading: true })
       this.openedAt = performance.now()
       this.poll()
+      this.loadAsides()
       this.schedule()
     }
     // After `reset`, which puts the last chat's card away, and the live line with it.
@@ -1010,6 +1047,8 @@ export class Conversation {
     this.modelsError = ''
     this.paintModels()
     this.log.innerHTML = LOG_HEAD
+    // The aside cards were the emptied log's; the next chat's are read by `show`.
+    this.asideEls.clear()
     this.back = null
     this.backBusy = false
     this.orphans.clear()
@@ -1043,7 +1082,7 @@ export class Conversation {
   startRename() {
     const title = this.$('.title')
     // A defining chat is headed by the routine it makes (`definingWords`), not a name to edit.
-    if (!this.thread || this.renaming || this.thread.defines) return
+    if (!this.thread || this.renaming || this.thread.defines || this.thread.readOnly) return
     this.renaming = this.thread.id
     // The name the person set, to edit; otherwise whatever is showing, as a starting point.
     title.textContent = this.thread.title || ''
@@ -1089,7 +1128,7 @@ export class Conversation {
     const hint = this.$('.defines')
     hint.hidden = !defining
     hint.textContent = defining ? defining.hint : ''
-    title.classList.toggle('fixed', Boolean(defining))
+    title.classList.toggle('fixed', Boolean(defining || t.readOnly))
     if (defining) title.textContent = defining.head
     // Not over a name being typed: a roster arriving mid-rename would wipe it.
     else if (this.renaming !== t.id) title.textContent = t.title || 'Untitled thread'
@@ -1097,7 +1136,7 @@ export class Conversation {
     // thread it no longer says what the session was opened to do — and a first load of a big
     // transcript starts near its end, so scrolling back for that is not always an option either.
     // The name leads the hover: the title is one line, cut with an ellipsis on a phone.
-    title.title = defining ? t.title || '' : [t.title || '', t.preview ? `Started with: ${t.preview}` : '', t.titleSource === 'person' ? 'Click to rename — save it empty to let Outpost name it' : 'Click to rename'].filter(Boolean).join('\n\n')
+    title.title = defining ? t.title || '' : [t.title || '', t.preview ? `Started with: ${t.preview}` : '', t.readOnly ? '' : t.titleSource === 'person' ? 'Click to rename — save it empty to let Outpost name it' : 'Click to rename'].filter(Boolean).join('\n\n')
     // The row is what to know before sending, not where the chat is: status is the strip's,
     // the repo and branch are the Workspace section's, and the model is on its own button.
     const bits = []
@@ -1260,7 +1299,7 @@ export class Conversation {
     dot.className = `dot ${this.look.key || 'idle'}`
     // Asleep once the unit has gone — aging ended it — said beside the status word, never over
     // it: "Done" is the news, and the next message wakes it.
-    const asleep = !running && t.structured && !t.canSend
+    const asleep = !running && t.structured && !t.canSend && !t.readOnly
     const word = this.look.status || 'Idle'
     const steps = running && t.steps > 0 ? ` · ${t.steps} step${t.steps === 1 ? '' : 's'}` : ''
     el.querySelector('.text').textContent = handing
@@ -1359,6 +1398,9 @@ export class Conversation {
 
   paintControls() {
     const t = this.thread
+    // A build run being read (builds.js, main.js `watchBuild`): nothing that types into it,
+    // answers it, changes it or ends it, and no Resume. Stop is the Builds tab's.
+    if (t.readOnly) return this.paintReadOnly()
     // `canSend` is the server's word, per thread: a session Outpost started whose unit is
     // running (launchers.md). The page never infers it from a live pid.
     const live = Boolean(t.canSend)
@@ -1373,6 +1415,9 @@ export class Conversation {
     const halt = this.$('.strip .halt')
     halt.hidden = !(live && key === 'working')
     if (halt.hidden) this.closeHalt()
+    // Ask aside under the same gate: a working chat is where a message waits and a question
+    // need not. `/btw` asks at any time the unit runs.
+    this.$('.composer .aside-btn').hidden = halt.hidden
     // No Agents button: the strip's agent count is always up and opens the same map, finished
     // agents included. Its place is the pin's, shown only on a pinned chat (aging.md).
     if (t.workspace?.pinned) acts.push(`<span class="pinned" title="Pinned — not archived or deleted until unpinned. Unpin from its row in the list.">${ICON.pin}Pinned</span>`)
@@ -1505,6 +1550,18 @@ export class Conversation {
     why.hidden = !reason
   }
 
+  /** The controls of a chat that may only be read: none, and a line saying so where the composer was. */
+  paintReadOnly() {
+    this.modelsOpen = false
+    this.paintModels()
+    this.closeHalt()
+    for (const sel of ['.strip .halt', '.composer', '.actions', '.ask']) this.$(sel).hidden = true
+    this.$('.actions').innerHTML = ''
+    const why = this.$('.nocomposer')
+    why.textContent = 'A build run, shown read only. Nothing can be typed into it.'
+    why.hidden = false
+  }
+
   /** Take the permission bar down and empty it, so nothing of it can outlive its thread. */
   clearAsk() {
     const ask = this.$('.ask')
@@ -1568,6 +1625,14 @@ export class Conversation {
       ask.querySelector('.row').hidden = question
       const opts = ask.querySelector('.opts')
       opts.hidden = !question
+      // None of the rows may fit, or the person may not want to go on at all (the owner,
+      // 2026-10-29): their own words, or Skip, which stops the session and waits for them.
+      const other = ask.querySelector('.other')
+      other.hidden = !question
+      if (other.dataset.id !== this.askId) {
+        other.elements.text.value = ''
+        other.dataset.id = this.askId
+      }
       if (question) {
         const html = d.options
           .map(
@@ -1598,6 +1663,7 @@ export class Conversation {
       if (this.thread !== t) return
       q.textContent = fallback
       q.hidden = false
+      ask.querySelector('.other').hidden = true
       paintCard(card, null)
       paintFiles(filesCard, null)
       ask.hidden = !fallback
@@ -2050,6 +2116,9 @@ export class Conversation {
       this.offset = res.offset || this.offset
       this.note(res)
       if (res.messages?.length) this.append(res.messages)
+      // Asides asked from another device, and the "handed to the session" a send made: read
+      // again as the chat moves, at most every `ASIDES_EVERY_MS`.
+      if (res.messages?.length && Date.now() - this.asidesAt > ASIDES_EVERY_MS) this.loadAsides()
       this.paintPartial(res.partial || '')
       this.settleQueued(res.messages || [])
       // Set up reading upwards; a chat started fresh reads on into its earlier conversations,
@@ -2058,6 +2127,8 @@ export class Conversation {
         this.back = { sources: [thread, ...[...(thread.earlier || [])].reverse()], k: 0, before: res.start || 0, done: false }
         this.nextSource()
         this.paintMore()
+        // Now it is known whether pages lie above: an aside older than this one waits for them.
+        this.placeAsides()
         this.maybeEarlier()
       }
       // How long opening a chat took, split at the answer: "switching is slow" was reported,
@@ -2203,7 +2274,7 @@ export class Conversation {
     const stick = this.stuck
     this.log.appendChild(this.draw(items, null, this))
     this.paintHeldNote()
-    this.placeLive()
+    this.placeAsides()
     this.placeHandoff()
     if (stick) this.toFoot()
   }
@@ -2221,6 +2292,8 @@ export class Conversation {
     let frag
     this.activity.above(() => (frag = this.draw(items, source, sink)))
     this.$('.more').after(frag)
+    // An aside older than the page below has its rows now.
+    this.placeAsides()
     // The request a kept handoff answered may be on this page: the block moves up to it, from
     // below the line being read to above it, and the view keeps that line by its height too.
     const was = this.hoEl?.offsetTop ?? 0
@@ -2264,12 +2337,10 @@ export class Conversation {
         const el = document.createElement('div')
         el.className = `onote ${it.tone === 'failure' ? 'failed' : it.tone === 'success' ? 'ok' : ''}`
         el.textContent = it.text
+        stampTs(el, it.ts)
         // A handoff's request: where its block anchors, drawn in the note's place (`placeHandoff`).
         // Not in an earlier conversation's page, whose handoff was used.
-        if (it.text === HANDOFF_LEAD && !source) {
-          el.classList.add('hask')
-          el.dataset.ts = String((typeof it.ts === 'number' ? it.ts : Date.parse(it.ts)) || 0)
-        }
+        if (it.text === HANDOFF_LEAD && !source) el.classList.add('hask')
         frag.appendChild(el)
         sink.group = null
         continue
@@ -2324,6 +2395,7 @@ export class Conversation {
     el.type = 'button'
     el.className = `steps agent${it.status === 'completed' ? '' : ' failed'}`
     el.dataset.group = group
+    stampTs(el, it.ts)
     el.title = 'Show the agent\'s report in Activity'
     el.textContent = it.summary || 'Agent finished'
     frag.appendChild(el)
@@ -2343,6 +2415,8 @@ export class Conversation {
       el.type = 'button'
       el.className = 'steps'
       el.dataset.group = it.id
+      // The run's first call: an aside asked while it ran goes after it (`placeAside`).
+      stampTs(el, it.ts)
       el.title = 'Show these steps here; each opens in Activity'
       el.setAttribute('aria-expanded', 'false')
       sink.group = { id: it.id, el, n: 0 }
@@ -2522,9 +2596,139 @@ export class Conversation {
     if (stick) this.toFoot()
   }
 
+  /**
+   * Ask the session aside (launchers.md *Asides*): answered beside its turn without interrupting
+   * it, and handed to it with the next message. Drawn at once as asked, filled when the answer
+   * lands. A session not running is told in a toast with nothing drawn: an aside never wakes one.
+   */
+  async askAside(question) {
+    const thread = this.thread
+    const q = String(question || '').trim()
+    if (!thread || !q) return
+    if (!thread.canSend) return this.onToast('The session is asleep: send it a message instead, which wakes it', 'err')
+    const local = { id: `local-${Date.now()}`, ts: new Date().toISOString(), question: q, answer: '', error: '', told: false, pending: true }
+    const list = this.asides.get(thread.id) || []
+    list.push(local)
+    this.asides.set(thread.id, list)
+    const box = this.$('.composer textarea')
+    box.value = ''
+    this.autosize()
+    this.paintSlash()
+    this.paintAsides()
+    let res
+    try {
+      res = await askAside(thread, q)
+    } catch (err) {
+      res = { ok: false, error: err.message || 'Could not ask that' }
+    }
+    // `loadAsides` may have swapped the list, and the server's copy for this card, meanwhile.
+    const now = this.asides.get(thread.id) || []
+    if (now.includes(local)) now.splice(now.indexOf(local), 1)
+    if (res.refused) this.onToast(res.error, 'err')
+    else {
+      const done = res.aside || { ...local, pending: false, error: res.error || 'Could not ask that' }
+      const same = now.findIndex((a) => a.id === done.id)
+      if (same >= 0) now[same] = done
+      else now.push(done)
+    }
+    if (this.thread?.id === thread.id) this.paintAsides()
+  }
+
+  /** The open chat's asides off the server, kept with any still being asked from here. */
+  async loadAsides() {
+    const thread = this.thread
+    if (!thread?.structured) return
+    this.asidesAt = Date.now()
+    let res
+    try {
+      res = await fetchAsides(thread)
+    } catch {
+      return // the next read draws them
+    }
+    if (this.thread?.id !== thread.id) return
+    const server = Array.isArray(res.asides) ? res.asides : []
+    const asking = (this.asides.get(thread.id) || []).filter((a) => a.id.startsWith('local-') && !server.some((s) => s.question === a.question))
+    this.asides.set(thread.id, [...server, ...asking])
+    this.paintAsides()
+  }
+
+  /**
+   * Each aside as a card in the log where it was asked (`placeAside`): the question, then the
+   * answer as Markdown, an error, or a spinner while it is asked. Only a card whose content moved
+   * is redrawn, so a read that appends leaves an open answer as it was.
+   */
+  paintAsides() {
+    const list = (this.thread && this.asides.get(this.thread.id)) || []
+    const keep = new Set(list.map((a) => a.id))
+    for (const [id, el] of this.asideEls) {
+      if (keep.has(id)) continue
+      el.remove()
+      this.asideEls.delete(id)
+    }
+    const stick = this.stuck
+    for (const a of list) {
+      let el = this.asideEls.get(a.id)
+      if (!el) {
+        el = document.createElement('div')
+        el.className = 'aside'
+        this.asideEls.set(a.id, el)
+      }
+      el.dataset.ts = String(Date.parse(a.ts) || Date.now())
+      const key = `${a.pending}|${a.told}|${a.error}|${a.answer.length}`
+      if (el.dataset.key !== key) {
+        el.dataset.key = key
+        const foot = a.pending || a.error ? '' : a.told ? 'Handed to the session with your next message.' : 'Answered from what the session knew. It gets this with your next message.'
+        el.innerHTML =
+          `<div class="when">aside · you · ${escape(when(a.ts))}</div><div class="q"></div>` +
+          (a.pending ? `<div class="a asking"><i class="spin"></i>Asking aside…</div>` : a.error ? `<div class="a err"></div>` : `<div class="a"></div>`) +
+          (foot ? `<div class="foot">${foot}</div>` : '')
+        el.querySelector('.q').textContent = a.question
+        if (a.error) el.querySelector('.a').textContent = a.error
+        else if (!a.pending) el.querySelector('.a').innerHTML = renderMarkdown(a.answer)
+      }
+    }
+    this.placeAsides()
+    if (stick) this.toFoot()
+  }
+
+  /** Every aside card in its place, in order; after a read added rows, or a page above did. */
+  placeAsides() {
+    for (const el of this.asideEls.values()) this.placeAside(el)
+    this.placeLive()
+  }
+
+  /**
+   * After the last row drawn at or before the aside's time (`data-ts`), and after any aside
+   * already there that is not newer. One older than every row drawn waits, out of the log, for the
+   * page above that holds its time; in a log read to its start it goes first.
+   */
+  placeAside(el) {
+    const at = Number(el.dataset.ts) || 0
+    const rows = [...this.log.children].filter((n) => n.dataset.ts && !n.classList.contains('aside'))
+    let after = null
+    for (const n of rows) {
+      if ((Number(n.dataset.ts) || 0) > at) break
+      after = n
+    }
+    if (!after) {
+      if (rows.length && this.back && !this.back.done) return el.remove()
+      if (rows.length) {
+        if (rows[0].previousElementSibling !== el) rows[0].before(el)
+        return
+      }
+      if (el.parentNode !== this.log) this.log.appendChild(el)
+      return
+    }
+    // A run's steps opened under its marker stay with it.
+    let n = after.nextElementSibling?.classList.contains('stepsblock') ? after.nextElementSibling : after
+    while (n.nextElementSibling && n.nextElementSibling !== el && n.nextElementSibling.classList.contains('aside') && (Number(n.nextElementSibling.dataset.ts) || 0) <= at) n = n.nextElementSibling
+    if (n.nextElementSibling !== el) n.after(el)
+  }
+
   bubble(it, source = null) {
     const el = document.createElement('div')
     el.className = `msg ${it.role}`
+    stampTs(el, it.ts)
     el.innerHTML = `<div class="when">${when(it.ts)}</div><div class="body"></div>`
     const body = el.querySelector('.body')
     // What the session says is Markdown, and it is read here rather than in a terminal, so it
@@ -2777,6 +2981,7 @@ export class Conversation {
         items.push({ fill: '/away all', label: '/away all', hint: 'the same for every chat with a running session' })
       }
       if ('/handoff'.startsWith(value.toLowerCase())) items.push({ fill: '/handoff', label: '/handoff', hint: 'this chat commits its work and writes its handoff now, whatever its size' })
+      if ('/btw'.startsWith(value.toLowerCase())) items.push({ fill: '/btw ', label: '/btw', hint: 'ask aside: answered now from what the session knows, without interrupting it; it gets the answer with your next message' })
       // Only a workspace chat has the routine tools (routines-tools.md, *Made from a chat*).
       if (this.thread?.workspace?.id && '/createroutine'.startsWith(value.toLowerCase())) items.push({ fill: '/createRoutine ', label: '/createRoutine', hint: 'this chat drafts a routine from the conversation and asks you to approve it — add how you want it, e.g. every night at 11' })
       // The skill is copied into the chat's workspace, so only a workspace chat can take it (api.md).
@@ -2846,12 +3051,15 @@ export class Conversation {
     const via = { github: 'the GitHub token', machine: "this machine's own access" }[r.via] || r.via
     const line = (k, v) => `<dt>${escape(k)}</dt><dd>${v}</dd>`
     const none = (t) => `<span class="none">${escape(t)}</span>`
+    // Unticked whatever the entry says: only the person's click turns it on.
+    const build = autoImplementOffer(r.visibility)
     el.innerHTML =
       `<div class="head">Register ${escape(d.name)}?</div>` +
       `<dl class="card">` +
       line('URL', `<span class="mono">${escape(d.url)}</span>`) +
       line('Base branch', `${escape(r.base)} ${none("— the remote's default")}`) +
       line('Reached with', `${escape(via)} ✓`) +
+      line('Issues', `<label class="check"><input type="checkbox" data-auto${build.can ? '' : ' disabled'} /> Build issues automatically</label>${build.can ? '' : `<div class="none">${escape(build.why)}</div>`}`) +
       line('Setup', d.setup.length ? d.setup.map((c) => `<div class="mono">${escape(c)}</div>`).join('') : none('none found — nothing is installed')) +
       line('Ports', d.ports.length ? escape(d.ports.map((p) => `${p.port} (${p.label})`).join(', ')) : none('none found')) +
       line('Environment', d.env.length ? `${escape(d.env.map((e) => e.name).join(', '))} ${none(`— from ${r.envFrom}, values to fill in Settings`)}` : none('none found')) +
@@ -2931,6 +3139,11 @@ export class Conversation {
     this.paintRegister()
   }
 
+  /** Whether the person ticked the register card's "Build issues automatically". */
+  autoTicked() {
+    return this.el.querySelector('.register input[data-auto]')?.checked === true
+  }
+
   /** The card's Register: saved to the catalogue, then added to this chat as `/addRepo` adds one. */
   async register() {
     const reg = this.registering
@@ -2938,7 +3151,7 @@ export class Conversation {
     if (!reg || !ws?.id || this.thread.id !== reg.threadId) return
     for (const b of this.el.querySelectorAll('.register button')) b.disabled = true
     try {
-      const res = await registerRepoToChat(ws.id, reg.scan.repo, reg.said)
+      const res = await registerRepoToChat(ws.id, reg.scan.repo, reg.said, this.autoTicked())
       if (!res.ok) throw new Error(res.error || 'Could not register it')
       if (res.repos) this.onCatalogue(res.repos)
       this.clearRegister()
@@ -2972,6 +3185,12 @@ export class Conversation {
         this.onToast(err.message || 'Could not mark it away', 'err')
       }
       return
+    }
+    // `/btw <question>` is Ask aside (`askAside`): the page's, never sent as a message.
+    const btw = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text)
+    if (btw) {
+      if (!(btw[1] || '').trim()) return this.onToast('Ask what? /btw <your question>', 'err')
+      return this.askAside(btw[1])
     }
     // `/handoff` is the Hand off button for a chat too small to be shown it: the page's, never
     // sent to the session, which would answer it as a question.
@@ -3054,6 +3273,8 @@ export class Conversation {
       this.paintPending()
       // The tail will draw it within a poll; nudge one now so it does not feel lost.
       this.poll()
+      // Any aside answered since the last message went with this one: its card says so now.
+      if (this.thread && (this.asides.get(this.thread.id) || []).some((a) => a.answer && !a.told)) this.loadAsides()
       this.onActed()
     } catch (err) {
       this.onToast(err.message || 'Could not send that', 'err')
@@ -3063,12 +3284,13 @@ export class Conversation {
     }
   }
 
-  /** Pick a numbered row off a question the session asked. */
-  async pick(option, expect) {
+  /** Pick a numbered row off a question the session asked, or answer it in `text` instead. */
+  async pick(option, expect, text = '') {
     if (!this.thread) return
     for (const b of this.el.querySelectorAll('.ask button')) b.disabled = true
     try {
-      const res = await pickOption(this.thread, option, expect, this.askId)
+      const res = text ? await writeAnswer(this.thread, text, this.askId) : await pickOption(this.thread, option, expect, this.askId)
+      this.$('.ask .other').elements.text.value = ''
       this.onToast(res.chose || 'Answered')
       // A set of questions moves straight to the next one; the next poll draws it.
       this.$('.ask').hidden = true

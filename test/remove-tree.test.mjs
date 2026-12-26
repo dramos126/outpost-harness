@@ -1,6 +1,6 @@
 // A workspace delete removes a folder a session left read-only, and never follows a link out of
-// it (docs/modules/workspaces.md): 398a976d's test left `temp/hard/cfg` mode 0555 holding a
-// link to the owner's credentials file, and every delete stopped there with EACCES.
+// it (docs/modules/workspaces.md): a test once left a read-only folder holding
+// a link to a file outside the workspace, and every delete stopped there with EACCES.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

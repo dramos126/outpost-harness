@@ -3,10 +3,22 @@
 Outpost's own licence is in `LICENSE`. Parts of Outpost were first derived from the software
 below, and its licence asks that this notice travel with them.
 
+## Simple Icons
+
+The Claude, GitHub, Jenkins, Home Assistant, Google and Cloudflare logo paths in
+`src/ui/settings/logos.js` are from Simple Icons 16.41.0, under CC0-1.0. The brands they draw
+are their owners' trademarks.
+
+## Monarch logo
+
+The Monarch butterfly in `src/ui/settings/logos.js` is from Monarch's own site
+(`https://www.monarch.com/favicon.svg`) and is Monarch's trademark.
+
 ## Cloudflare security-audit skill
 
-`vendor/security-audit/` is Cloudflare's, unchanged, under the MIT licence in
-`vendor/security-audit/LICENSE` (Copyright (c) 2025-2026 Cloudflare, Inc.).
+`vendor/security-audit/` is Cloudflare's, under the MIT licence in
+`vendor/security-audit/LICENSE` (Copyright (c) 2025-2026 Cloudflare, Inc.). Its files are
+unchanged; its two test files are left out, and the `README.md` there is Outpost's.
 
 ## Bot Crossing
 

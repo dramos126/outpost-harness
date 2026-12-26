@@ -14,6 +14,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { CONFIG_DIR } from './workspaces/catalogue.mjs'
 import { normaliseCustom } from './workspaces/push-steps.mjs'
+import { ntfyAddress, validTopic } from './notify/ntfy.mjs'
 
 const FILE = path.join(CONFIG_DIR, 'settings.json')
 const VERSION = 1
@@ -83,11 +84,12 @@ function normaliseContainers(raw) {
 /**
  * What "push" means for a chat's work, unless its repo says otherwise (catalogue `push`):
  * `main` — merge the latest main in, then land the branch on main; `remote` — merge main in,
- * then push the work branch alone and leave main as it is; `custom` — merge main in, push the
- * work branch, then carry out the steps the owner's sentence was read as (`custom: { sentence,
+ * then push the work branch alone and leave main as it is; `pr` — merge main in, push the work
+ * branch and open or update its pull request, so that main moves only by merging that;
+ * `custom` — merge main in, push the work branch, then carry out the steps the owner's sentence was read as (`custom: { sentence,
  * steps }`, workspaces/push-steps.mjs) (docs/proposals/settings.md, phase 2).
  */
-export const PUSH_MODES = Object.freeze(['main', 'remote', 'custom'])
+export const PUSH_MODES = Object.freeze(['main', 'remote', 'pr', 'custom'])
 
 /**
  * `{ mode, custom? }`. `custom` without steps that can be carried out falls back to `main`;
@@ -100,6 +102,50 @@ function normalisePush(raw) {
   return custom ? { mode, custom } : { mode }
 }
 
+/** The levels the CLI's `--effort` takes. */
+export const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
+/** What the agent lane's build run is started on (lane.md): a contract is small and written out, so not the largest model. */
+const LANE_BUILD = Object.freeze({ model: 'sonnet', effort: 'high' })
+
+/** And its review run (lane-review.md): short, and what it misses is merged, so a larger one. */
+const LANE_REVIEW = Object.freeze({ model: 'opus', effort: 'medium' })
+/** Minutes a pushed head may go without a verdict from its checks before the owner is told. */
+const CI_WAIT_MINUTES = 15
+/** Open pull requests to a stack (lane-review.md, *A stack*) before the next waits for the owner to merge. */
+const STACK_MAX = 5
+/** Repos the lane has a run going for at once: more would only spend the plan's window sooner. */
+const MAX_RUNS = 2
+/** No build, review or walk test starts with a plan window at or past its percent (lane.md, `planHold`). */
+const MAX_PERCENT = Object.freeze({ fiveHour: 70, weekly: 80 })
+
+/**
+ * Whole percents from 1 to 100. Anything else is the default, never "no limit": 0 is what a blank
+ * field reads as, and would stop everything.
+ */
+function normaliseMaxPercent(raw) {
+  const pct = (v, d) => (Number.isInteger(v) && v >= 1 && v <= 100 ? v : d)
+  return { fiveHour: pct(raw?.fiveHour, MAX_PERCENT.fiveHour), weekly: pct(raw?.weekly, MAX_PERCENT.weekly) }
+}
+
+function normaliseLane(raw) {
+  // A model reaches the CLI as an argument, so it is one plain word and never a flag.
+  const run = (given, usual) => {
+    const model = str(given?.model)
+    const effort = str(given?.effort)
+    return { model: /^[A-Za-z0-9][\w.[\]-]*$/.test(model) ? model : usual.model, effort: EFFORTS.includes(effort) ? effort : usual.effort }
+  }
+  const wait = Number(raw?.ciWaitMinutes)
+  return {
+    build: run(raw?.build, LANE_BUILD),
+    review: run(raw?.review, LANE_REVIEW),
+    ciWaitMinutes: Number.isFinite(wait) && wait >= 1 ? wait : CI_WAIT_MINUTES,
+    // One is no stack at all: each then waits for the merge of the one before it.
+    stackMax: Number.isInteger(raw?.stackMax) && raw.stackMax >= 1 ? raw.stackMax : STACK_MAX,
+    maxRuns: Number.isInteger(raw?.maxRuns) && raw.maxRuns >= 1 ? raw.maxRuns : MAX_RUNS,
+    maxPercent: normaliseMaxPercent(raw?.maxPercent),
+  }
+}
+
 const empty = () => ({
   environments: [],
   aging: { ...AGING_DEFAULTS },
@@ -107,14 +153,16 @@ const empty = () => ({
   // Null until somebody saves one: the page keeps the choice it cached in its own browser
   // rather than being repainted to the default by a server that was never told.
   appearance: null,
-  integrations: { github: { secret: '' }, jenkins: { url: '', user: '', secret: '', notifySecret: '' }, claude: { secret: '', kind: '' } },
+  integrations: { github: { secret: '' }, jenkins: { url: '', user: '', secret: '', notifySecret: '', checkoutCredential: '' }, claude: { secret: '', kind: '' }, homeassistant: { url: '', secret: '' }, monarch: { secret: '', clientId: '', clientScope: '', scope: '' }, google: { clientId: '', clientSecret: '', secret: '', scope: '', account: '', workspace: false }, cloudflare: { secret: '' }, githubApps: {}, infisical: { url: '', environment: 'prod', clientId: '' } },
   git: { name: '', email: '' },
   push: { mode: 'main' },
+  lane: { build: { ...LANE_BUILD }, review: { ...LANE_REVIEW }, ciWaitMinutes: CI_WAIT_MINUTES, stackMax: STACK_MAX, maxRuns: MAX_RUNS, maxPercent: { ...MAX_PERCENT } },
   // How hard the container fence is drawn (launchers.md); every field safe by default.
   containers: { ...CONTAINER_DEFAULTS },
-  // Whether a restart is worth a Discord message (resilience.md). The webhook itself is a
-  // secret, `discord-webhook` in the store; this file names no secret it does not need to.
-  notify: { onRestart: false },
+  // Whether a restart is worth a message, and the ntfy server and topic messages go to
+  // (resilience.md). `ntfy.secret` names ntfy's token in the store, blank for a server that needs
+  // none; the Discord webhook is a secret, `discord-webhook`, and not named here.
+  notify: { onRestart: false, ntfy: { server: '', topic: '', secret: '' } },
 })
 
 /** Names of secrets and a URL, never values: the file stays exportable (setup.md). */
@@ -122,10 +170,40 @@ function normaliseIntegrations(raw) {
   return {
     github: { secret: str(raw?.github?.secret) },
     // `notifySecret`: the token Jenkins presents when it posts a build's result (integrations-ci.md).
-    jenkins: { url: str(raw?.jenkins?.url).replace(/\/+$/, ''), user: str(raw?.jenkins?.user), secret: str(raw?.jenkins?.secret), notifySecret: str(raw?.jenkins?.notifySecret) },
+    // `checkoutCredential`: the id (not a secret) of the Jenkins credential the jobs Outpost makes check out with.
+    jenkins: { url: str(raw?.jenkins?.url).replace(/\/+$/, ''), user: str(raw?.jenkins?.user), secret: str(raw?.jenkins?.secret), notifySecret: str(raw?.jenkins?.notifySecret), checkoutCredential: str(raw?.jenkins?.checkoutCredential) },
     // How chats sign in to Claude (claude-auth.mjs): a subscription token or an API key.
     claude: { secret: str(raw?.claude?.secret), kind: ['subscription', 'api'].includes(str(raw?.claude?.kind)) ? str(raw.claude.kind) : '' },
+    // The house the `ha_*` tools reach (integrations-homeassistant.md).
+    homeassistant: { url: str(raw?.homeassistant?.url).replace(/\/+$/, ''), secret: str(raw?.homeassistant?.secret) },
+    // Monarch's own MCP server (integrations-monarch.md): the store's name for the sign-in's
+    // tokens, the client id Monarch registered for this Outpost and the scope it was registered
+    // for, and the scope the sign-in was granted — `mcp:write` in it is what lets a chat change.
+    monarch: { secret: str(raw?.monarch?.secret), clientId: str(raw?.monarch?.clientId), clientScope: str(raw?.monarch?.clientScope), scope: str(raw?.monarch?.scope) },
+    // Google's own MCP servers (integrations-google.md): the client the owner made in Google
+    // Cloud (its id, and the store's name for its secret), the store's name for the sign-in's
+    // tokens, the scope granted and the account signed in, and whether it is a Workspace account
+    // — which only chooses the setup steps Settings shows.
+    google: { clientId: str(raw?.google?.clientId), clientSecret: str(raw?.google?.clientSecret), secret: str(raw?.google?.secret), scope: str(raw?.google?.scope), account: str(raw?.google?.account), workspace: raw?.google?.workspace === true },
+    // The API token the `cloudflare_*` tools call with (integrations-cloudflare.md): the store's name for it.
+    cloudflare: { secret: str(raw?.cloudflare?.secret) },
+    // The GitHub Apps made (github-apps.mjs): ids and names. Each key is in the store.
+    githubApps: normaliseGithubApps(raw?.githubApps),
+    // Where a secret's `ref` is read (secrets/infisical.mjs): the address, the environment's slug and
+    // the machine identity's client id. Its client secret is in the store.
+    infisical: { url: str(raw?.infisical?.url).replace(/\/+$/, ''), environment: str(raw?.infisical?.environment) || 'prod', clientId: str(raw?.infisical?.clientId) },
   }
+}
+
+/** A record is kept only with an app id and a slug, which links are built from. */
+function normaliseGithubApps(raw) {
+  const out = {}
+  for (const [which, a] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+    const slug = str(a?.slug)
+    if (!/^[a-z]{1,16}$/.test(which) || !Number.isInteger(a?.id) || !/^[\w-]+$/.test(slug)) continue
+    out[which] = { id: a.id, clientId: str(a.clientId), slug, name: str(a.name) || slug, owner: str(a.owner), botLogin: str(a.botLogin), botId: Number.isInteger(a.botId) ? a.botId : 0 }
+  }
+  return out
 }
 
 function normaliseAging(raw) {
@@ -196,6 +274,13 @@ function normaliseEnvironment(raw) {
   return { name, host, user: str(raw.user) || 'root', port, key: str(raw.key), actions }
 }
 
+/** Held to what a save is: a file edited by hand or imported could carry a password in the address. */
+function normaliseNtfy(raw) {
+  const server = ntfyAddress(raw?.server)
+  const topic = str(raw?.topic)
+  return { server, topic: validTopic(topic) ? topic : '', secret: server ? str(raw?.secret) : '' }
+}
+
 function normalise(raw) {
   const s = empty()
   s.environments = (Array.isArray(raw?.environments) ? raw.environments : []).map(normaliseEnvironment).filter(Boolean)
@@ -206,8 +291,9 @@ function normalise(raw) {
   // Who commits in a workspace: written into every mirror's config (workspaces.md).
   s.git = { name: str(raw?.git?.name), email: str(raw?.git?.email) }
   s.push = normalisePush(raw?.push)
+  s.lane = normaliseLane(raw?.lane)
   s.containers = normaliseContainers(raw?.containers)
-  s.notify = { onRestart: raw?.notify?.onRestart === true }
+  s.notify = { onRestart: raw?.notify?.onRestart === true, ntfy: normaliseNtfy(raw?.notify?.ntfy) }
   return s
 }
 
@@ -290,6 +376,19 @@ export async function saveContextLimits(raw) {
   const context = normaliseContext(raw)
   await writeSettings({ ...s, context })
   return context
+}
+
+/** The two percents and `maxRuns`, which Settings has in one form: what `GET /api/plan-limits` answers. */
+export async function readPlanLimits() {
+  const { maxPercent, maxRuns } = (await readSettings()).lane
+  return { ...maxPercent, maxRuns }
+}
+
+export async function savePlanLimits(raw) {
+  const s = await readSettings()
+  // One left out keeps what it was: a page open since before there was one must not reset it.
+  await writeSettings({ ...s, lane: { ...s.lane, maxPercent: raw, maxRuns: raw?.maxRuns ?? s.lane.maxRuns } })
+  return readPlanLimits()
 }
 
 /** The appearance as saved; what `GET /api/appearance` answers before any save. */

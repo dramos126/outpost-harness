@@ -148,6 +148,18 @@ export async function runtimeReady() {
   return { ok: true, version }
 }
 
+/** The base image with `packages`, not built: its Containerfile and the tag `baseImage` gives it. */
+export async function baseImageSpec(packages = []) {
+  const wanted = [...new Set(packages.filter((p) => PACKAGE_NAME.test(p)))].sort()
+  let file = await fsp.readFile(path.join(BASE_DIR, 'Containerfile'), 'utf8')
+  // The man folder first: the slim base has none, and a JDK's install fails creating its links
+  // there (the openjdk-on-slim bug), which is the package this was added for.
+  if (wanted.length) file += `RUN mkdir -p /usr/share/man/man1 \\\n && apt-get update \\\n && apt-get install -y --no-install-recommends ${wanted.join(' ')} \\\n && rm -rf /var/lib/apt/lists/*\n`
+  const name = wanted.length ? 'outpost-base-plus' : 'outpost-base'
+  const tag = `localhost/${name}:${createHash('sha256').update(file).digest('hex').slice(0, 12)}`
+  return { wanted, file, tag }
+}
+
 /**
  * Outpost's base image, built here the first time it is needed and tagged by its
  * Containerfile's content. Answers the tag. A build takes a minute; it is said in the log.
@@ -158,13 +170,7 @@ export async function runtimeReady() {
  * since they become part of a build step.
  */
 export async function baseImage(log = async () => {}, packages = []) {
-  const wanted = [...new Set(packages.filter((p) => PACKAGE_NAME.test(p)))].sort()
-  let file = await fsp.readFile(path.join(BASE_DIR, 'Containerfile'), 'utf8')
-  // The man folder first: the slim base has none, and a JDK's install fails creating its links
-  // there (the openjdk-on-slim bug), which is the package this was added for.
-  if (wanted.length) file += `RUN mkdir -p /usr/share/man/man1 \\\n && apt-get update \\\n && apt-get install -y --no-install-recommends ${wanted.join(' ')} \\\n && rm -rf /var/lib/apt/lists/*\n`
-  const name = wanted.length ? 'outpost-base-plus' : 'outpost-base'
-  const tag = `localhost/${name}:${createHash('sha256').update(file).digest('hex').slice(0, 12)}`
+  const { wanted, file, tag } = await baseImageSpec(packages)
   const have = await execFileAsync('podman', ['image', 'exists', tag], { timeout: 30000 }).then(() => true, () => false)
   if (have) return tag
   await log(`Building the container image ${tag}${wanted.length ? ` with ${wanted.join(', ')}` : ''} — the first time on this machine takes a minute`)
@@ -408,7 +414,11 @@ async function which(bin) {
  * containers can be found and removed with it.
  */
 export function podmanArgs({ name, image, mounts, workdir, passEnv, env = {}, labels = {}, network = 'host', publish = [] }) {
-  const args = ['run', '--rm', '-i', '--replace', '--name', name, '--userns', 'keep-id', '-w', workdir]
+  // `no-new-privileges`: no setuid or file-capability binary can raise what a process in the
+  // box may do. The image has no sudo and Playwright runs Chromium unsandboxed by default, so
+  // nothing used it; checked 2026-11-22 that node, git, python and a nested user namespace all
+  // still work under it.
+  const args = ['run', '--rm', '-i', '--replace', '--name', name, '--userns', 'keep-id', '--security-opt', 'no-new-privileges', '-w', workdir]
   // `host` shares the host's network namespace, so `127.0.0.1:5274` is the same address inside
   // and nothing is published — but the container reaches everything on the host's loopback and
   // LAN. `private` is a pasta network of its own (`PRIVATE_NETWORK`): only Outpost's ports on

@@ -24,10 +24,12 @@ const launcher = {
 mock.module('../server/scan.mjs', { namedExports: { scanAll: async () => ({ threads: [thread], failed: [] }), sessionIdOf: (_h, ref) => ref.cliSessionId } })
 mock.module('../server/launchers/index.mjs', { namedExports: { activeLauncher: async () => launcher } })
 mock.module('../server/usage.ts', { namedExports: { readUsage: async () => ({ ok: false }) } })
-mock.module('../server/notify/index.mjs', { namedExports: { notify: async () => ({ ok: true }) } })
+const told = []
+mock.module('../server/notify/index.mjs', { namedExports: { notify: async (e) => (told.push(e.event), { ok: true }) } })
 mock.module('../server/state/retry-log.mjs', { namedExports: { logDecision: () => {} } })
 mock.module('../server/config.mjs', { namedExports: { readSettings: async () => ({}) } })
-mock.module('../server/workspaces/index.mjs', { namedExports: { workspaceFor: async () => null } })
+let workspace = null
+mock.module('../server/workspaces/index.mjs', { namedExports: { workspaceFor: async () => workspace } })
 mock.module('../server/handoff/rules.ts', { namedExports: { contextLevel: () => 'ok' } })
 
 const { recordHookEvent } = await import('../server/state/hooks.mjs')
@@ -80,6 +82,27 @@ test('a person clearing the budget gets a fresh five', async () => {
   await sendDue()
   assert.equal(sent.length, 1)
   assert.equal((await retryStates()).get(SID).attempts, 1)
+  await hook('Stop')
+  await tick()
+})
+
+test('a walk test’s session that stalls or breaks is told to nobody and never restarted; made a chat, it is', async () => {
+  await clearRetry(SID)
+  sent.length = told.length = 0
+  workspace = { routine: { id: '00000000', walkTest: true } }
+  for (const error of ['overloaded', 'authentication_failed']) {
+    await hook('StopFailure', { error })
+    await tick()
+    assert.equal((await retryStates()).get(SID), undefined, error)
+    await hook('Stop')
+    await tick()
+  }
+  assert.deepEqual([sent, told], [[], []])
+  workspace.routine.promoted = true
+  await hook('StopFailure', { error: 'overloaded' })
+  await tick()
+  assert.deepEqual(told, ['stalled'])
+  workspace = null
   await hook('Stop')
   await tick()
 })

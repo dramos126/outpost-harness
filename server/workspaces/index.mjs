@@ -16,8 +16,14 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { DEFAULT_MODEL, idFor, listRepos, nameFromUrl, repoById, testRemote } from './catalogue.mjs'
+import { DEFAULT_MODEL, RUN_NEVER_TOOLS, idFor, listRepos, nameFromUrl, repoById, testRemote } from './catalogue.mjs'
 import { detectEnv, detectPackages, detectSetup } from './scan.mjs'
+import { repoVisibility } from './auto-implement.mjs'
+import { configChange, fullReport, judge, mergeRefusal, postVerdict, refusal, standardAt, statusSummary, tellGithub } from './standard.mjs'
+import { docsOnlyRefusal } from './docs-hold.mjs'
+import { keepLevel } from './levels.mjs'
+import { mergeBlocked, trunkOf } from './stack.mjs'
+import { noteBranches, startTidy, tidyBranches } from './landed.mjs'
 import {
   addDetachedWorktree,
   defaultBranch,
@@ -27,6 +33,7 @@ import {
   fillCheckout,
   freeBranchName,
   git,
+  resumeBranch,
   startWorkBranch,
   mergeBase,
   mergeInto,
@@ -36,26 +43,35 @@ import {
   pushToBase,
   remoteHasBranch,
   remoteHasTag,
+  remoteTip,
   removeWorktree,
   sweepMirror,
   MIRRORS_DIR,
   validBranchName,
+  remoteHasWork,
   worktreeStatus,
   heldWork,
 } from './git.mjs'
 import { describeStep } from './push-steps.mjs'
-import { watchBuild, watchCommit } from '../jenkins-results.mjs'
+import { wakeRuleOf, watchBuild, watchCommit } from '../jenkins-results.mjs'
+import { prBuildRefusal } from '../pr-builds.mjs'
+import { noteChatPull } from '../state/chat-pulls.mjs'
+import { pushRefusal } from '../jenkins-levels.ts'
 import { hostsNamed } from '../hosts.mjs'
-import { githubCreatePull, githubMergePull, githubPull, integrationsView, jenkinsBuild, jobAllowed, listJenkinsJobs, remoteFor, repoKey } from '../integrations.mjs'
-import { readSettings } from '../config.mjs'
+import { githubAs } from '../github-apps.mjs'
+import { appRemoteFor, githubCreatePull, githubMergePull, githubPull, githubRepoOf, integrationsView, jenkinsBuild, jenkinsJobIndex, jobAllowed, listJenkinsJobs, remoteFor, repoKey } from '../integrations.mjs'
+import { EFFORTS, readSettings } from '../config.mjs'
 import { GENERATED, writePointerFile, writePolicy } from './policy.mjs'
 import { copySource, writeEnvLocal } from './data.mjs'
 import { DATASETS_DIR, datasetNamed, manifestOf, provisionData, publishWrite, readState, removeFromSource, syncRead, syncWrite, takeSnapshot } from './datasets.mjs'
-import { FORWARDED_PORTS, containerPlan, removeContainerFiles, removeContainers, runInContainer } from '../containers/index.mjs'
+import { storeReady, storeState } from './store.mjs'
+import { FORWARDED_PORTS, baseImageSpec, containerPlan, removeContainerFiles, removeContainers, runInContainer } from '../containers/index.mjs'
 import { assignHostPorts, detectPorts } from '../containers/ports.mjs'
 import { hookStates } from '../state/hooks.mjs'
-import { envVars } from './environment.mjs'
-import { APPROVAL_TOOL, DEFAULT_TOOLS, TOOL_GROUPS, mcpConfigFor, mintMcpToken, revokeMcpTokens, toolRulesFor } from '../mcp/index.mjs'
+import { EnvUnread, envVars } from './environment.mjs'
+import { describeRepo } from './repo-settings.mjs'
+import { listSecrets } from '../secrets/index.mjs'
+import { APPROVAL_TOOL, DEFAULT_TOOLS, TOOL_GROUPS, mcpConfigFor, mintMcpToken, promoteMcpToken, revokeMcpTokens, toolRulesFor } from '../mcp/index.mjs'
 import * as structured from '../launchers/structured.mjs'
 import { PORT } from '../auth.mjs'
 import { trustDirectory } from '../trust.mjs'
@@ -111,6 +127,10 @@ function nameFor(spec, repos) {
 
 async function load() {
   if (loaded) return
+  // A store that did not mount leaves an empty folder where the workspaces should be. Read as
+  // the truth, every session record would be forgotten below as stranded. Nothing is loaded
+  // until it is there; the next call looks again.
+  if (!(await storeState(WORKSPACES_DIR)).ready) return
   loaded = true
   let ids = []
   try {
@@ -118,13 +138,27 @@ async function load() {
   } catch {
     return
   }
+  const cutOff = []
   for (const id of ids) {
     try {
       const m = JSON.parse(await fsp.readFile(path.join(dirFor(id), MANIFEST), 'utf8'))
-      if (m && m.id === id) manifests.set(id, m)
+      // One already held was written by this process while the folder was being read.
+      if (!m || m.id !== id || manifests.has(id)) continue
+      // Preparation runs inside the server, so one read off disk as `preparing` has nobody
+      // preparing it: left so, its routine never ran again and its chat could not be retried.
+      // `cutOff` is how the runner knows a walk's or a lane's run to start once more.
+      if (m.status === 'preparing') {
+        Object.assign(m, { status: 'failed', step: '', error: 'Outpost restarted while it was preparing', cutOff: true })
+        cutOff.push(m)
+      }
+      manifests.set(id, m)
     } catch {
       /* a directory without a manifest is not a workspace */
     }
+  }
+  for (const m of cutOff) {
+    await write(m).catch((err) => console.warn(`[outpost] could not mark ${m.id} failed:`, err?.message || err))
+    await logger(m.id)(`FAILED: ${m.error}`)
   }
   await forgetStranded(new Set(ids)).catch((err) => console.warn('[outpost] could not clear stranded session records:', err?.message || err))
   // A restart owed for /addRepo when Outpost last stopped (remountWhenIdle).
@@ -161,6 +195,11 @@ async function forgetStranded(present) {
  * sat "running" forever (2026-10-04). Each write now waits for the last.
  */
 const writing = new Map()
+
+/** Chats whose folder is being removed right now (`deleteWorkspace`). */
+const removing = new Set()
+/** Whether a chat was deleted, or is being, while `m` was held across a wait: a write would bring it back. */
+const gone = (m) => removing.has(m.id) || manifests.get(m.id) !== m
 
 function write(m) {
   m.updatedAt = now()
@@ -219,15 +258,67 @@ const FALLBACK_MODE = 'acceptEdits'
  * The groups Outpost gives rather than a person: `approval` to every session, `work` to every
  * workspace chat, and `routine` (routine_step, routine_end) to a routine's run and nothing
  * else — a chat that could call `routine_end` would be saying how a run it is not ended.
+ *
+ * `github`, the read tools, comes with a repo on GitHub as well as by choice: a routine's run
+ * takes its groups from the repo's Tools, which most repos leave empty, so the weekly Renovate
+ * run could merge a pull request but not find one (2026-11-16). It reads and never asks, so it
+ * is safe unattended. It stays choosable, for a chat with no GitHub repo of its own.
+ *
+ * `homeassistant:read` goes to every chat, the owner's choice (2026-12-05): any chat may be the
+ * one asked about the house, and it only reads. `homeassistant:write` comes from New chat's
+ * list for a chat started by hand, and here for a run only when its routine says
+ * `changesHome` — a routine made to change the house, which its card said when it was saved
+ * (integrations-homeassistant.md).
+ *
+ * `monarch:read` comes here for a run only when its routine says `readsMonarch`, which its card
+ * said when it was saved: a household's every transaction is not every run's to read. Never
+ * `monarch:write` — every Monarch change waits on the person (integrations-monarch.md). A run
+ * promoted to a chat may get both from its token, never from here (`promoteRun`).
+ *
+ * `lane` is the agent lane's build run's alone, in place of `work` and `routine`: `work` holds
+ * `push`, which can land on main, and more that no unwatched build may do (lane.md, *What a run
+ * is granted*). A build also gets `catalogue`, to read another repo's files. `review` is a review run's,
+ * in place of all of them, of `github` and of that (lane-review.md).
  */
-const CHOSEN_BY_OUTPOST = new Set(['approval', 'work', 'routine'])
-const ownGroups = (m) => ['work', ...(m.routine ? ['routine'] : [])]
+const CHOSEN_BY_OUTPOST = new Set(['approval', 'work', 'routine', 'lane', 'review'])
+/**
+ * Groups a routine's run, or a chat that never asks, never gets, whatever its repo's tools say:
+ * `jenkins:jobs`, whose every change is asked and neither has anybody to ask (integrations-ci-jobs.md). A recipe naming it is refused
+ * when saved (catalogue.mjs `RUN_NEVER_TOOLS`); this drops one a hand-edited catalogue still has.
+ */
+const NEVER_A_RUN = new Set(RUN_NEVER_TOOLS)
+const ownGroups = (m) => [
+  ...(laneRun(m) ? (m.routine.review ? ['review'] : ['lane', 'catalogue']) : readOnlyRun(m) ? [] : ['work', 'homeassistant:read']),
+  ...(m.routine && !laneRun(m) ? ['routine'] : []),
+  ...(m.routine?.changesHome && !readOnlyRun(m) ? ['homeassistant:write'] : []),
+  ...(m.routine?.readsMonarch && !readOnlyRun(m) ? ['monarch:read'] : []),
+  // Not a walk test's: its tasks come with its message, and an issue read would tell it the answer.
+  // Nor a review's, whose own tools read its one pull request.
+  ...(!readOnlyRun(m) && (m.repos || []).some((r) => githubRepoOf(r.url)) ? ['github'] : []),
+]
+
+/** The agent lane's run, a build or a review, until it is promoted to a chat (lane.md). */
+const laneRun = (m) => Boolean(m.routine?.lane && !m.routine.promoted)
+/** A walk test's run only reads and reports, and a review's reads and reviews, until promoted to a chat (routines.md, *The walk test*; lane-review.md). */
+const readOnlyRun = (m) => Boolean((m.routine?.walkTest || m.routine?.review) && !m.routine.promoted)
+/**
+ * Denied to such a run, on top of the recipe's: what writes, what runs a command, and a
+ * sub-agent, whose reads would not be in the count. A deny beats the floor's allow.
+ */
+const READ_ONLY_DENY = ['Bash', 'Monitor', 'Edit', 'Write', 'NotebookEdit', 'Agent', 'Task']
 
 /** A spec's `routine`, kept only whole: which routine, its name, which run. */
 function runOf(r) {
   const id = String(r?.id || '').trim()
   const runId = String(r?.runId || '').trim()
-  return id && runId ? { id, name: String(r?.name || '').trim(), runId } : null
+  // `writeData: false`: the routine never reads or writes its repos' write datasets, so its run
+  // gets no copy (setUpRepo). The nightly docs sync made 31 of 96 full copies in a month.
+  // `changesHome`: its run may change Home Assistant, without asking (`ownGroups`).
+  // `readsMonarch`: its run may read Monarch (`ownGroups`).
+  // `changesMonarchInChat`: once promoted, its chat may change Monarch (`promoteMcpToken`).
+  // `walkTest`: its run only reads (`readOnlyRun`).
+  // `lane`: a build run, with that grant and no other (`laneRun`); with `review`, a review of one.
+  return id && runId ? { id, name: String(r?.name || '').trim(), runId, ...(r?.writeData === false ? { writeData: false } : {}), ...(r?.changesHome === true ? { changesHome: true } : {}), ...(r?.readsMonarch === true ? { readsMonarch: true } : {}), ...(r?.changesMonarchInChat === true ? { changesMonarchInChat: true } : {}), ...(r?.walkTest === true ? { walkTest: true } : {}), ...(r?.lane === true ? { lane: true } : {}), ...(r?.review === true ? { review: true } : {}) } : null
 }
 
 /**
@@ -246,24 +337,43 @@ export function permissionModeFor(spec, recipe, defaultMode) {
 }
 
 /**
- * A new workspace from a spec: `{ repos: [{ id, base? }], prompt?, name?, model?,
- * permissionMode? }`. Returns the manifest at once; preparation runs on, and its progress
+ * Which tool groups the session gets from Outpost's MCP server: the spec's list if it
+ * gave one, else the first recipe's, else the default. Unknown names are dropped, and so
+ * are the groups nobody chooses (`ownGroups`), and for a routine's run or a chat that never
+ * asks (a failure's) those it never gets.
+ */
+export const sessionToolGroups = (spec, first, defaultMode) =>
+  // A walk test is a cold read: none of the repo's tools, no memory of earlier chats. A build run
+  // reads what its issue names, and a repo's tools may start a Jenkins job.
+  (spec.routine?.walkTest || spec.routine?.lane ? [] : Array.isArray(spec.tools) ? spec.tools : first?.tools?.length ? first.tools : [...DEFAULT_TOOLS]).filter((g) => TOOL_GROUPS[g] && !CHOSEN_BY_OUTPOST.has(g) && !((spec.routine || permissionModeFor(spec, first, defaultMode) === 'dontAsk') && NEVER_A_RUN.has(g)))
+
+/**
+ * A new workspace from a spec: `{ repos: [{ id, base?, branch? }], prompt?, name?, model?,
+ * effort?, permissionMode? }`, `branch` being one the remote has already, to go on from, and a
+ * walk test's or a review's repo naming the `commit` to be on. Returns the manifest at once; preparation runs on, and its progress
  * is in the manifest's `status` and `step` and in the log.
  *
  * `defines` and `lead` are the caller's, never the spec's: a routine's defining chat
  * (routines.md, *Defining chats*) is `defines: { routineId }`, and `lead` is held on the manifest
  * (`heldNote`) to ride in front of the person's first message, once, as setup's note does.
  */
-export async function createWorkspace(spec, { permissionMode: defaultMode, defines = null, lead = '' }) {
+export async function createWorkspace(spec, { permissionMode: defaultMode, defines = null, lead = '', restore = null, personPrompt = false }) {
+  // Into the folder under an unmounted store, a chat would be lost the moment the store mounts.
+  await storeReady(WORKSPACES_DIR)
   await load()
   const wanted = Array.isArray(spec.repos) ? spec.repos : []
   const repos = []
   for (const w of wanted) {
     const recipe = await repoById(w.id)
     if (!recipe) throw new Error(`No repo "${w.id}" in the catalogue`)
-    repos.push({ recipe, base: String(w.base || '').trim() })
+    // A walk test's, both of whose walks are of one version wherever the base is by then, and a
+    // review's, which counts for the commit it read.
+    const commit = (spec.routine?.walkTest || spec.routine?.review) && /^[0-9a-f]{40}$/.test(w.commit) ? w.commit : ''
+    repos.push({ recipe, base: String(w.base || '').trim(), branch: String(w.branch || '').trim(), commit })
   }
-  const id = randomBytes(4).toString('hex')
+  // A restore keeps the deleted chat's id: its transcripts sit under the folder name the CLI
+  // made from the old cwd, and only a workspace at that same path finds them again.
+  const id = restore?.id || randomBytes(4).toString('hex')
   const name = String(spec.name || '').trim() || nameFor(spec, repos.map((r) => r.recipe))
   const slug = slugify(name)
   // The first repo is the session's cwd. Its recipe decides the defaults the spec did not.
@@ -276,22 +386,30 @@ export async function createWorkspace(spec, { permissionMode: defaultMode, defin
     updatedAt: now(),
     prompt: String(spec.prompt || '').trim(),
     model: String(spec.model || '').trim() || DEFAULT_MODEL,
+    // None is the CLI's own default for the model.
+    ...(EFFORTS.includes(spec.effort) ? { effort: spec.effort } : {}),
     permissionMode: permissionModeFor(spec, first, defaultMode),
     status: 'preparing',
     step: 'Starting',
     error: '',
-    repos: repos.map(({ recipe, base }) => ({
+    repos: repos.map(({ recipe, base, branch, commit }) => ({
       id: recipe.id,
       name: recipe.name,
       url: recipe.url,
       path: path.join(dirFor(id), recipe.id),
       base: base || recipe.baseBranch || '',
       branch: '',
+      ...(branch ? { resume: branch } : {}),
+      // The commit it is made at, off the remote: still on it, it holds no work (`landed`).
+      ...(commit ? { commit } : {}),
       finish: recipe.finish || 'push',
     })),
     primary: repos.length ? path.join(dirFor(id), repos[0].recipe.id) : dirFor(id),
     launch: null,
-    sessionIds: [],
+    sessionIds: restore ? [...restore.sessionIds] : [],
+    // Brought back pinned: what deleted it was a timer, and while the disk is still over budget
+    // the next pass would take it again the moment its session went quiet. Unpinning is the person's.
+    ...(restore ? { pinned: true, restored: { at: now(), sessionId: restore.resume } } : {}),
     // The routine run this is, if one: `{ id, name, runId }`, and once settled `outcome`,
     // `endedAt` and `promoted` (routines.md). The roster hides a run until it is promoted.
     routine: runOf(spec.routine),
@@ -299,18 +417,121 @@ export async function createWorkspace(spec, { permissionMode: defaultMode, defin
     // is approved. Kept off the Chats list by the page, and out of aging while its routine exists.
     ...(defines ? { defines: { routineId: String(defines.routineId || '').trim() || null } } : {}),
     ...(lead ? { heldNote: String(lead) } : {}),
-    // Which tool groups the session gets from Outpost's MCP server: the spec's list if it
-    // gave one, else the first recipe's, else the default. Unknown names are dropped, and so
-    // are the groups nobody chooses (`ownGroups`).
-    tools: (Array.isArray(spec.tools) ? spec.tools : first?.tools?.length ? first.tools : [...DEFAULT_TOOLS]).filter((g) => TOOL_GROUPS[g] && !CHOSEN_BY_OUTPOST.has(g)),
+    // The first message was typed by the person (New chat), so it is logged as theirs.
+    ...(personPrompt ? { personPrompt: true } : {}),
+    tools: sessionToolGroups(spec, first, defaultMode),
   }
   await write(m)
-  const job = prepare(m, repos).finally(() => preparing.delete(id))
+  const job = prepare(m, repos, restore?.resume || '').finally(() => preparing.delete(id))
   preparing.set(id, job)
   return m
 }
 
-async function prepare(m, repos) {
+/**
+ * Bring back a chat whose workspace was deleted while its conversation is still on disk: a new
+ * workspace under the same id, prepared as a new chat is, its session started with `--resume`
+ * on the newest of its transcripts (`conversationsOf`). The checkout is fresh — a deleted
+ * workspace held no unpushed work, or it would not have been deleted without `force` — so what
+ * comes back is the conversation, the repo at its base's latest and setup run again.
+ */
+export async function restoreWorkspace(id, { name = '', permissionMode } = {}) {
+  await load()
+  if (manifests.has(id) || (await fsp.stat(dirFor(id)).then(() => true, () => false))) throw new Error('That chat is still here')
+  const left = await conversationsOf(id)
+  if (!left.length) throw new Error('Nothing of that chat is left on disk to bring back')
+  const newest = left[left.length - 1]
+  const spec = { name, repos: newest.repoId ? [{ id: newest.repoId }] : [] }
+  return createWorkspace(spec, { permissionMode, restore: { id, sessionIds: left.map((c) => c.sessionId), resume: newest.sessionId } })
+}
+
+/**
+ * The deleted chats aging's log names that can be brought back: deleted or budgeted away within
+ * `days`, the folder still gone, and a conversation of theirs still on disk. `lines` are the log's
+ * raw lines (aging.mjs `readAgingLog`); the newest line per workspace wins. Newest first.
+ */
+export async function restorableWorkspaces(lines, { days = 14 } = {}) {
+  await load()
+  const since = now() - days * 86400000
+  const seen = new Map()
+  for (const line of lines) {
+    let e
+    try {
+      e = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if ((e.event !== 'deleted' && e.event !== 'budget') || !/^[a-f0-9]{8}$/.test(e.workspace || '')) continue
+    const at = Date.parse(e.at)
+    if (!(at >= since)) continue
+    seen.set(e.workspace, { id: e.workspace, name: String(e.name || ''), at, event: e.event })
+  }
+  const out = []
+  for (const c of seen.values()) {
+    if (manifests.has(c.id) || (await fsp.stat(dirFor(c.id)).then(() => true, () => false))) continue
+    if ((await conversationsOf(c.id)).length) out.push(c)
+  }
+  return out.sort((a, b) => b.at - a.at)
+}
+
+/**
+ * The transcripts the CLI kept for a workspace's sessions, oldest first: `{ sessionId, repoId,
+ * mtime }`, the repo the checkout the session ran in ('' for a chat with none). Under
+ * `~/.claude/projects`, in the folders the CLI names after each cwd (every `/` and `.` a `-`,
+ * containers/index.mjs); the cwd a transcript records decides, the folder name only narrows,
+ * since that encoding is lossy (harnesses.md).
+ */
+async function conversationsOf(id) {
+  const root = path.join(os.homedir(), '.claude', 'projects')
+  const home = dirFor(id)
+  const prefix = home.replace(/[/.]/g, '-')
+  let dirs = []
+  try {
+    dirs = (await fsp.readdir(root)).filter((d) => d === prefix || d.startsWith(prefix + '-'))
+  } catch {
+    return []
+  }
+  const out = []
+  for (const d of dirs) {
+    let files = []
+    try {
+      files = (await fsp.readdir(path.join(root, d))).filter((f) => /^[0-9a-f-]{36}\.jsonl$/.test(f))
+    } catch {
+      continue
+    }
+    for (const f of files) {
+      const file = path.join(root, d, f)
+      const cwd = await transcriptCwd(file)
+      const rel = cwd ? path.relative(home, cwd) : '..'
+      if (rel.startsWith('..') || path.isAbsolute(rel)) continue
+      const st = await fsp.stat(file).catch(() => null)
+      if (st) out.push({ sessionId: f.slice(0, -'.jsonl'.length), repoId: rel.split(path.sep)[0] || '', mtime: st.mtimeMs })
+    }
+  }
+  return out.sort((a, b) => a.mtime - b.mtime)
+}
+
+/** The first `cwd` a transcript's opening lines record, or ''. Only the head is read: a transcript runs to megabytes. */
+async function transcriptCwd(file) {
+  const fh = await fsp.open(file, 'r').catch(() => null)
+  if (!fh) return ''
+  try {
+    const size = 262144
+    const { buffer, bytesRead } = await fh.read(Buffer.alloc(size), 0, size, 0)
+    for (const line of buffer.subarray(0, bytesRead).toString('utf8').split('\n')) {
+      try {
+        const o = JSON.parse(line)
+        if (typeof o?.cwd === 'string' && o.cwd) return o.cwd
+      } catch {
+        /* a line cut off at the read's end, or not JSON */
+      }
+    }
+    return ''
+  } finally {
+    await fh.close()
+  }
+}
+
+async function prepare(m, repos, resume = '') {
   const log = logger(m.id)
   const step = async (text) => {
     m.step = text
@@ -320,7 +541,7 @@ async function prepare(m, repos) {
   try {
     await log(`Preparing "${m.name}" (${m.id})`)
     for (let i = 0; i < repos.length; i++) {
-      const { recipe } = repos[i]
+      const { recipe, commit } = repos[i]
       const entry = m.repos[i]
       await step(`Fetching ${recipe.name}`)
       const remote = await remoteFor(recipe)
@@ -331,8 +552,12 @@ async function prepare(m, repos) {
       // chat started with none was `outpost/outpost-9` and a second piece of work in the same
       // chat went on the first one's branch.
       entry.branch = ''
-      await step(`Checking out ${recipe.name} at the latest ${entry.base}`)
-      await addDetachedWorktree(mirror, entry.path, entry.base, log)
+      await step(`Checking out ${recipe.name} at ${commit ? commit.slice(0, 7) : `the latest ${entry.base}`}`)
+      await addDetachedWorktree(mirror, entry.path, entry.base, log, commit)
+      if (entry.resume) {
+        await resumeBranch(entry.path, entry.resume)
+        entry.branch = entry.resume
+      }
       const filled = await fillCheckout(entry.path, remote)
       if (filled) await log(`${recipe.name}: ${filled}`)
       await excludeGenerated(mirror, GENERATED)
@@ -361,7 +586,9 @@ async function prepare(m, repos) {
     await log(`Runs in a container (${plan.image})${plan.network === 'private' ? ', private network' : ''}`)
     // The repo's Environment now, so a secret it needs is there from the session's first
     // moment; data paths join it once setup has copied the data.
-    for (let i = 0; i < repos.length; i++) await writeChatEnv(m.repos[i], repos[i].recipe, log)
+    // A variable that cannot be read stops no chat: it may be the one to mend the provider.
+    for (let i = 0; i < repos.length; i++) await writeChatEnv(m, m.repos[i], repos[i].recipe, log)
+    if (gone(m)) return
     await step('Trusting the checkout')
     const trusted = await trustDirectory(m.primary)
     if (!trusted.ok) throw new Error(trusted.error)
@@ -371,7 +598,7 @@ async function prepare(m, repos) {
     let mcpArgs = []
     const groups = [...new Set([...m.tools, 'approval', ...ownGroups(m)])]
     {
-      const token = await mintMcpToken(m.id, groups)
+      const token = await mintMcpToken(m.id, groups, { unaskedHome: Boolean(m.routine?.changesHome), monarchInChat: Boolean(m.routine?.changesMonarchInChat), workInChat: readOnlyRun(m) || laneRun(m) })
       const file = path.join(dirFor(m.id), 'mcp.json')
       await fsp.writeFile(file, JSON.stringify(mcpConfigFor({ url: `http://127.0.0.1:${PORT}/mcp`, token }), null, 2) + '\n', { mode: 0o600 })
       mcpArgs = ['--mcp-config', file]
@@ -383,6 +610,7 @@ async function prepare(m, repos) {
     // Always a model: a chat given none runs on the default, never on whatever the CLI's own
     // settings happen to say on this machine.
     extra.push('--model', (m.model || DEFAULT_MODEL).split(/\s+/)[0].toLowerCase())
+    if (EFFORTS.includes(m.effort)) extra.push('--effort', m.effort)
     for (const entry of m.repos.slice(1)) extra.push('--add-dir', entry.path)
     // Setup runs alongside the session, not before it (the owner's): the chat is there to read
     // and plan in as soon as its checkouts are, and the session is told setup is still running
@@ -391,7 +619,8 @@ async function prepare(m, repos) {
     // has no setup, no "do not install" and no note — Outpost's own had none, and its chat was
     // told to wait for an install that never came, then that it had finished (2026-10-04).
     const needing = []
-    for (const r of m.repos.filter((x) => !x.oneOff)) if (await hasSetup(await repoById(r.id))) needing.push(r)
+    // None for a review, which runs nothing: a pull request's install scripts would run to no end.
+    for (const r of m.repos.filter((x) => !x.oneOff && !m.routine?.review)) if (await hasSetup(await repoById(r.id))) needing.push(r)
     const toSetUp = needing.map((r) => r.name)
     const started = await structured.start({
       dir: m.primary,
@@ -401,6 +630,7 @@ async function prepare(m, repos) {
       rules: [WORK_RULE, portsRule(m), toSetUp.length ? setupNotice(toSetUp) : ''].filter(Boolean).join('\n\n'),
       container: { image: plan.image, mounts: plan.mounts, env: plan.env, network: plan.network, publish },
       bashFree,
+      resume,
     })
     if (!started.ok) throw new Error(started.error)
     m.launch = { target: started.target, at: now() }
@@ -410,7 +640,9 @@ async function prepare(m, repos) {
     await log(`Session started (unit ${started.record.unit})`)
     if (m.prompt) {
       // The FIFO buffers: a prompt written before the CLI reads is read when it does.
-      const sent = await structured.sendPrompt(started.record, m.prompt)
+      const env = envNotes(m)
+      const sent = await structured.sendPrompt(started.record, m.prompt, { lead: env.text, person: Boolean(m.personPrompt) })
+      if (sent.ok) env.told()
       m.promptSentAt = sent.ok ? now() : 0
       m.promptError = sent.ok ? '' : sent.error
       await write(m)
@@ -550,7 +782,7 @@ async function runSetups(m) {
   const finished = []
   for (;;) {
     // A chat deleted while its setup ran: stop, and write nothing back.
-    if (manifests.get(m.id) !== m) return
+    if (gone(m)) return
     const item = m.setup.repos.find((s) => s.state === 'pending')
     if (!item) break
     item.state = 'running'
@@ -566,7 +798,7 @@ async function runSetups(m) {
       item.error = String(err?.message || err)
     }
     item.endedAt = now()
-    if (manifests.get(m.id) !== m) return
+    if (gone(m)) return
     await write(m)
     finished.push(item)
   }
@@ -618,8 +850,14 @@ async function setUpRepo(m, repoId) {
   }
   entry.copyVars = vars
   await log('Data and environment')
-  entry.dataVars = (await provisionData(recipe, dirFor(m.id), log)).vars
-  await writeChatEnv(entry, recipe, log)
+  const clone = (await storeState(WORKSPACES_DIR)).mode === 'clone'
+  entry.dataVars = (await provisionData(recipe, dirFor(m.id), log, { write: m.routine?.writeData !== false, clone })).vars
+  const unwritten = await writeChatEnv(m, entry, recipe, log)
+  if (unwritten) {
+    // The setup's own note tells the chat: not the same words twice.
+    delete m.envUnread?.[entry.id]
+    throw new Error(unwritten)
+  }
   await log('Done')
   await chatLog(`${recipe.name} set up`)
 }
@@ -669,17 +907,49 @@ async function tellSetup(m, items) {
  * once the message is delivered: a send that fails keeps the note for the next try.
  */
 async function withHeldNote(m, text) {
+  const env = envNotes(m)
   return {
     text,
-    lead: m.heldNote || '',
+    // The log draws a block's first note: a failure goes ahead of setup's, good news behind it.
+    lead: (env.failed ? [env.text, m.heldNote] : [m.heldNote, env.text]).filter(Boolean).join('\n'),
     async commit() {
-      if (m.spokenAt && !m.heldNote) return
+      if (m.spokenAt && !m.heldNote && !env.text) return
       m.spokenAt ||= now()
       m.heldNote = ''
       m.heldNoteView = null
+      env.told()
       await write(m)
     },
   }
+}
+
+/**
+ * What the chat is still to be told of its `.env.local` files (`writeChatEnv`): those left
+ * unwritten, and those written since. One note for all its repos, sent ahead of the next message
+ * rather than as a turn of its own. `text` is '' with nothing to say; `told`, once it is sent,
+ * forgets what it said and nothing that came up meanwhile.
+ */
+function envNotes(m) {
+  const unread = { ...m.envUnread }
+  const written = { ...m.envWritten }
+  const told = () => {
+    for (const [said, held] of [[unread, m.envUnread], [written, m.envWritten]]) {
+      for (const [id, words] of Object.entries(said)) if (held?.[id] === words) delete held[id]
+    }
+  }
+  const whys = Object.values(unread)
+  const names = Object.values(written)
+  const good = names.length ? `.env.local in ${names.join(' and ')} is written now.` : ''
+  if (!whys.length && !good) return { text: '', failed: false, told }
+  const byItself = Object.keys(unread).every((id) => m.envOwed?.[id]?.down)
+  const reminder = [
+    ...(whys.length
+      ? [`${whys.join(' ')} Nothing newer is in that file, data paths included. It is written again ${byItself ? 'by itself once it can be read, or ' : ''}when the repo is saved in Settings › Repos. Tell the person in a line if the work needs it.`]
+      : []),
+    ...(good ? [`${good} An app already running keeps what it read at its start.`] : []),
+  ].join(' ')
+  const text = `<outpost-note tone="${whys.length ? 'failure' : 'success'}">${[...whys, good].filter(Boolean).join(' · ')}</outpost-note>\n<system-reminder>Outpost sent this, not the person: ${reminder}</system-reminder>`
+  return { text, failed: whys.length > 0, told }
 }
 
 /** `withHeldNote` for a session by its id, for a send that knows only the thread; null outside a workspace. */
@@ -861,10 +1131,105 @@ export async function detectRepoPorts(id) {
 }
 
 /**
+ * A catalogued repo's standing with each rule's findings, for its page: read off the mirror as
+ * last fetched, nothing saved. `scanned: false` when there is no mirror yet.
+ */
+export async function repoStandard(id) {
+  const recipe = await repoById(id)
+  if (!recipe) throw new Error('No such repo in Settings › Repos')
+  const mirror = mirrorPath(recipe.id)
+  if (!(await fsp.stat(mirror).then(() => true, () => false))) return { scanned: false }
+  const base = recipe.baseBranch || (await defaultBranch(mirror).catch(() => 'main'))
+  return { scanned: true, base, standard: await standardAt(mirror, `origin/${base}`, recipe, { detail: true }) }
+}
+
+/** Measure a repo again and keep the level on its entry: after a register, a push or a walk. */
+export const refreshStandard = keepLevel
+
+/**
+ * Judge a commit the remote already has and post `outpost/standard` on it, for work pushed from
+ * outside Outpost (`POST /api/catalogue/<id>/standard-status`): a ruleset that requires the status
+ * would hold it for good. Throws in words when there is nothing to judge or GitHub refuses it.
+ */
+export async function postStandardStatus(id, sha) {
+  const recipe = await repoById(id)
+  if (!recipe) throw new Error('No such repo in Settings › Repos')
+  const { verdict } = await judgePushed(recipe, sha)
+  await postVerdict(recipe.url, sha, verdict)
+  return { commit: sha, state: verdict.ok ? 'success' : 'failure', summary: statusSummary(verdict), standard: verdict }
+}
+
+/** A commit on a branch of the remote, judged off the mirror as just fetched; nothing is posted. */
+async function judgePushed(recipe, sha) {
+  if (!/^[0-9a-f]{40}$/.test(String(sha || ''))) throw new Error('sha is a full commit hash')
+  if (!githubRepoOf(recipe.url)) throw new Error(`${recipe.name} is not on GitHub, so there is no status to post`)
+  const mirror = await ensureMirror(recipe, () => {}, await remoteFor(recipe))
+  // The mirror holds every chat's unpushed commits too.
+  const on = await git(['branch', '-r', '--contains', sha], { cwd: mirror }).catch(() => '')
+  if (!on.trim()) throw new Error(`${sha.slice(0, 7)} is on no branch of ${recipe.name}'s remote`)
+  const verdict = await judge(mirror, sha, recipe)
+  if (!verdict) throw new Error(`${recipe.name} has no .outpost/standard.json at ${sha.slice(0, 7)}, so there is nothing to check`)
+  return { mirror, verdict }
+}
+
+/** The `standard_check` tool: the whole report on one checkout as it stands. */
+export async function checkStandard(id, { repo = '' } = {}) {
+  await load()
+  const m = manifests.get(id)
+  if (!m) throw new Error('No such workspace')
+  const entry = oneEntry(m, repo)
+  return fullReport(entry.path, await repoById(entry.id), entry.name)
+}
+
+/** Thrown when a push is refused before anything left: an unwatched run's for the repo standard, or by a `hold`. */
+class PushRefused extends Error {}
+
+/**
+ * The push gate (workspaces-git.md): the checkout's HEAD judged as it would be pushed, the base
+ * already merged in. `bases` are the refs its config may be the same as. A run nobody watches is
+ * refused by a throw; any other goes on, and the answer carries what is wrong. Answers the commit
+ * that was judged, which is what the caller must push: HEAD can move under it. `hold(commit)` answers
+ * why that commit may not go out for a reason of the caller's own, whoever is watching, or ''.
+ */
+async function gate(m, entry, recipe, bases, hold = async (_commit) => '') {
+  const commit = (await git(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: entry.path })).trim()
+  const held = await hold(commit)
+  if (held) {
+    await logger(m.id)(`Push refused: ${held}`)
+    throw new PushRefused(`${entry.name} was not pushed: ${held}`)
+  }
+  const verdict = await judge(entry.path, commit, recipe || { url: entry.url, baseBranch: entry.base })
+  const changed = await configChange(entry.path, commit, bases)
+  if (unattended(m)) {
+    const why = refusal({ verdict, changed }, { repo: entry.name, base: entry.base })
+    if (why) {
+      await logger(m.id)(`Push refused: ${why}`)
+      throw new PushRefused(why)
+    }
+  }
+  return { commit, verdict, notes: { ...(verdict && !verdict.ok ? { standard: verdict } : {}), ...(changed ? { configChanged: changed } : {}) } }
+}
+
+/**
+ * Judge the work branch, push it, and tell GitHub. The status goes up before anything is landed on
+ * the base: a ruleset that requires it refuses a commit without one.
+ */
+async function pushJudged(m, entry, recipe, remote, bases, hold) {
+  const judged = await gate(m, entry, recipe, bases, hold)
+  await pushBranch(entry.path, entry.branch, remote, judged.commit)
+  // Written down at once, whatever fails next: a branch not written down is never looked for again.
+  await noteBranches(entry, [entry.branch])
+  const statusError = await tellGithub(entry.url, judged.commit, judged.verdict)
+  if (statusError) judged.notes.statusError = statusError
+  return judged
+}
+
+/**
  * `/registerRepo <url>`: a catalogue entry for a repo not in it yet, read off the repo — reached
  * as a catalogued one would be with no secret named (the GitHub integration, else this machine),
- * its mirror cloned, and its ports, setup and Environment read from the base's latest with
- * `git show` (scan.mjs). Nothing is saved: the page shows it on a card, and Register saves it.
+ * its mirror cloned, and its ports, setup, Environment and standing against the repo standard
+ * read from the base's latest with `git show` (scan.mjs). Nothing is saved: the page shows it
+ * on a card, and Register saves it.
  * The mirror stays, so a second try or the add that follows is a fetch.
  */
 export async function scanForRegister(url) {
@@ -901,6 +1266,9 @@ export async function scanForRegister(url) {
     base,
     via: remote.via,
     envFrom: found.envFrom,
+    standard: found.standard,
+    // What the card's "Build issues automatically" may offer (auto-implement.mjs).
+    visibility: (await repoVisibility(asked)).visibility,
   }
 }
 
@@ -908,20 +1276,22 @@ export async function scanForRegister(url) {
  * What a scan reads off a mirror's base (scan.mjs, `detectPorts`) and, with Jenkins set up, the
  * jobs that build its URL — `jobs` null when Jenkins is not, so "none build it" is told from
  * "not asked". Jenkins not answering is no jobs: a suggestion is never worth a failed scan.
+ * `standard` is the repo's standing, `recipe` its entry (none yet for one not catalogued).
  */
-async function readRepoFor(mirror, base, url) {
+async function readRepoFor(mirror, base, url, recipe) {
   const read = async (rel) => git(['-C', mirror, 'show', `origin/${base}:${rel}`]).catch(() => null)
   const env = await detectEnv(read)
   const v = await integrationsView().catch(() => null)
   const jobs = v?.jenkins?.configured && v.jenkins.url ? (await listJenkinsJobs(url).catch(() => [])).filter((j) => j.builds).map((j) => j.name) : null
-  return { setup: await detectSetup(read), ports: await detectPorts(read, listFor(mirror, base)), env: env.env, envFrom: env.from, jobs, packages: await detectPackages(read) }
+  return { setup: await detectSetup(read), ports: await detectPorts(read, listFor(mirror, base)), env: env.env, envFrom: env.from, jobs, packages: await detectPackages(read), standard: await standardAt(mirror, `origin/${base}`, { ...recipe, url, baseBranch: base }) }
 }
 
 /**
  * `/rescanRepo <name>`: a catalogued repo read again, and what the scan would change in its
  * entry. Only additions and replacements are proposed, never a removal: a field the scan found
  * nothing for is left as the owner has it, an Environment name already there keeps its value,
- * and a job already listed stays. Nothing is saved; the card's Update does (`applyRescan`).
+ * and a job already listed stays. No setting is saved; the card's Update does that
+ * (`applyRescan`). The standing is a measurement, not a setting, and is kept at once.
  */
 export async function scanForRescan(name) {
   const asked = String(name || '').trim().toLowerCase()
@@ -931,8 +1301,9 @@ export async function scanForRescan(name) {
   const remote = await remoteFor(recipe)
   const mirror = await ensureMirror(recipe, () => {}, remote)
   const base = recipe.baseBranch || (await defaultBranch(mirror))
-  const found = await readRepoFor(mirror, base, recipe.url)
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  const found = await readRepoFor(mirror, base, recipe.url, recipe)
+  await keepLevel(recipe.id).catch((err) => console.warn(`[outpost] ${recipe.id}: its level was not kept: ${err?.message || err}`))
+  const same =(a, b) => JSON.stringify(a) === JSON.stringify(b)
   const changes = {}
   if (found.setup.length && !same(found.setup, recipe.setup)) changes.setup = { from: recipe.setup, to: found.setup }
   const portsOf = (list) => list.map((p) => p.port).sort((a, b) => a - b)
@@ -946,7 +1317,7 @@ export async function scanForRescan(name) {
   const packagesAdd = found.packages.filter((p) => !recipe.packages.includes(p))
   if (packagesAdd.length && !recipe.containerImage) changes.packagesAdd = packagesAdd
   const needs = recipe.containerImage ? found.packages : []
-  return { id: recipe.id, name: recipe.name, base, envFrom: found.envFrom, changes, image: recipe.containerImage, needs }
+  return { id: recipe.id, name: recipe.name, base, envFrom: found.envFrom, changes, image: recipe.containerImage, needs, standard: found.standard }
 }
 
 /**
@@ -1042,11 +1413,19 @@ async function statusOf(entry, { fresh = true } = {}) {
  */
 export async function listWorkspaces({ active = null } = {}) {
   await load()
+  // A repo set to `pr` is stamped `prOnly`, so the panel offers no button that says it lands on
+  // the base. Read once a roster; a settings file that will not read costs the stamp alone, and
+  // Finish asks again for itself.
+  const [recipes, settings] = await Promise.all([listRepos().catch(() => []), readSettings().catch(() => null)])
+  const pushOf = new Map(recipes.map((r) => [r.id, r.push]))
   const out = []
   for (const m of manifests.values()) {
     const repos = []
     const fresh = !active || active.has(m.id)
-    for (const entry of m.repos) repos.push({ ...entry, git: m.status === 'ready' ? await statusOf(entry, { fresh }) : null })
+    for (const entry of m.repos) {
+      const prOnly = Boolean(settings) && pushModeOf({ push: pushOf.get(entry.id) }, settings) === 'pr'
+      repos.push({ ...entry, ...(prOnly ? { prOnly } : {}), git: m.status === 'ready' ? await statusOf(entry, { fresh }) : null })
+    }
     out.push({ ...m, repos, dir: dirFor(m.id) })
   }
   out.sort((a, b) => b.createdAt - a.createdAt)
@@ -1087,6 +1466,18 @@ export async function workspaceById(id) {
   return manifests.get(id) || null
 }
 
+/** Whether there is no such workspace any more, and not only one that could not be read: its manifest is not on disk. */
+export async function workspaceGone(id) {
+  if (await workspaceById(id)) return false
+  return fsp.stat(path.join(dirFor(id), MANIFEST)).then(
+    () => false,
+    (err) => {
+      if (err?.code === 'ENOENT') return true
+      throw err
+    }
+  )
+}
+
 /** Every workspace's manifest, no git status. */
 export async function workspaceManifests() {
   await load()
@@ -1101,6 +1492,15 @@ export async function readLog(id) {
   }
 }
 
+/** The branches some chat's work of this repo starts on, which are never deleted as landed. */
+const basesOf = async (repo) => new Set((await workspaceManifests()).flatMap((m) => m.repos.filter((r) => r.id === repo).map((r) => r.base)))
+
+/** A pushed or merged branch is deleted on GitHub if main has it, else looked at again later (landed.mjs). */
+const tidy = (entry, branches, log) => tidyBranches(entry, branches, { log, bases: basesOf })
+
+/** Look again every hour. Called once, by the API at boot. */
+export const startBranchTidy = () => startTidy({ bases: basesOf })
+
 export async function pushWorkspaceRepo(id, repoId) {
   await load()
   const m = manifests.get(id)
@@ -1110,9 +1510,20 @@ export async function pushWorkspaceRepo(id, repoId) {
   if (entry.oneOff) return { ok: false, error: `${entry.name} is not in Settings › Repos — it was added to be read, so it is not pushed` }
   if (!entry.branch) return { ok: false, error: `No work has been started in ${entry.name} — there is no branch to push` }
   const recipe = await repoById(entry.id)
-  await pushBranch(entry.path, entry.branch, await remoteFor(recipe || { url: entry.url }))
-  statusCache.delete(entry.path)
-  return { ok: true, branch: entry.branch }
+  const remote = await remoteFor(recipe || { url: entry.url })
+  await fetchBranch(entry.path, entry.base, remote)
+  // Nothing is merged in here, so what the base changed since is not this push's change.
+  const since = (await git(['merge-base', `origin/${entry.base}`, 'HEAD'], { cwd: entry.path })).trim()
+  try {
+    const { notes } = await pushJudged(m, entry, recipe, remote, [since, `origin/${entry.base}`])
+    await tidy(entry, [entry.branch], logger(m.id))
+    return { ok: true, branch: entry.branch, ...notes }
+  } catch (err) {
+    if (err instanceof PushRefused) return { ok: false, error: err.message }
+    throw err
+  } finally {
+    statusCache.delete(entry.path)
+  }
 }
 
 /**
@@ -1240,7 +1651,8 @@ export async function addRepo(id, { repo = '', notify = false, said = '', local 
   // Its Environment now; its install, data and data paths in the background, as preparation
   // gives a checkout (setUp). A repo added to be read has none of them: an unknown repo's
   // install scripts are not run, on purpose (`setup: []` above).
-  if (!oneOff) await writeChatEnv(entry, recipe, log)
+  const unwritten = oneOff ? '' : await writeChatEnv(m, entry, recipe, log)
+  if (gone(m)) throw new Error('No such workspace')
   const trusted = await trustDirectory(entry.path)
   if (!trusted.ok) await log(`Could not trust ${entry.path}: ${trusted.error}`)
   m.repos.push(entry)
@@ -1280,7 +1692,10 @@ export async function addRepo(id, { repo = '', notify = false, said = '', local 
     (inBox
       ? ` git commands inside ${entry.path} will not work from this session until Outpost restarts it, which it does by itself as soon as this turn ends — the conversation carries on, and a note says so. start_work and push work before that, since Outpost runs them.`
       : '') +
-    clashNote
+    clashNote +
+    (unwritten ? ` ${unwritten}` : '')
+  // Said in the line above, or by the setup about to run: not held for a second telling.
+  delete m.envUnread?.[entry.id]
   let since = 0
   if (notify) {
     // The person's own words are the message, and what Outpost did is a reminder beside them,
@@ -1314,11 +1729,106 @@ export async function addRepo(id, { repo = '', notify = false, said = '', local 
  * there wins over a path Outpost chose. Secrets are read from the store now, so a value
  * changed in Settings lands at the next write (`refreshEnvFor`). Paths only are kept on the
  * manifest; a secret is never written anywhere but this file.
+ *
+ * With a variable that cannot be read the file is left as it was, never rewritten without it,
+ * and why is answered and kept on the manifest `m` for the chat to be told (`envNotes`), the
+ * checkout marked as owed a write (`envOwed`, `retryOwedEnv`); `''` once written. A chat
+ * deleted while the variables were read gets neither, and `''`. `read` is the caller's when one
+ * read serves several chats.
+ *
+ * One checkout's writes go one after another, the read inside the turn: a read that waited
+ * longer than a later one's would otherwise write its older values last. `retrying` is the mark
+ * a retry read for, outside any turn: with that mark gone or replaced, it writes nothing.
  */
-async function writeChatEnv(entry, recipe, log = async () => {}) {
-  const vars = { ...(entry.copyVars || {}), ...(entry.dataVars || {}), ...(entry.snapshotVars || {}), ...(recipe ? await envVars(recipe) : {}) }
+const envWriting = new Map()
+
+function writeChatEnv(m, entry, recipe, log, read, retrying) {
+  const next = (envWriting.get(entry.path) || Promise.resolve()).catch(() => {}).then(() => writeEnvInTurn(m, entry, recipe, log, read, retrying))
+  envWriting.set(entry.path, next)
+  return next
+}
+
+async function writeEnvInTurn(m, entry, recipe, log = async () => {}, read = () => envVars(recipe), retrying) {
+  let env = {}
+  let unread = null
+  try {
+    if (recipe) env = await read()
+  } catch (err) {
+    if (!(err instanceof EnvUnread)) throw err
+    unread = err
+  }
+  // The read can wait out a provider's timeout, long enough for the chat to be deleted.
+  if (gone(m)) return ''
+  if (retrying && m.envOwed?.[entry.id] !== retrying) return ''
+  if (unread) {
+    const why = `.env.local in ${entry.name} was left as it was — ${unread.message}.`
+    m.envUnread = { ...m.envUnread, [entry.id]: why }
+    // A new object each time: a retry whose read waited tells by it that it has been overtaken.
+    m.envOwed = { ...m.envOwed, [entry.id]: { down: unread.down } }
+    delete m.envWritten?.[entry.id]
+    await log(why)
+    await write(m)
+    return why
+  }
+  const vars = { ...(entry.copyVars || {}), ...(entry.dataVars || {}), ...(entry.snapshotVars || {}), ...env }
   if (Object.keys(vars).length) await log(`Writing .env.local in ${entry.name}: ${Object.keys(vars).join(', ')}`)
   await writeEnvLocal(entry.path, vars)
+  if (gone(m)) return ''
+  if (m.envOwed?.[entry.id]) {
+    delete m.envOwed[entry.id]
+    delete m.envUnread?.[entry.id]
+    m.envWritten = { ...m.envWritten, [entry.id]: entry.name }
+    await write(m)
+  }
+  return ''
+}
+
+/** How often a `.env.local` owed for a provider that is down is tried again. */
+const ENV_RETRY_MS = 60_000
+
+/**
+ * One go at every `.env.local` a ready chat is owed for a provider that did not answer, each
+ * repo's variables read once for all its chats. Still down, nothing is said or logged again. A
+ * key found gone or refused is said once (`writeChatEnv`) and waits for a save.
+ */
+async function retryOwedEnv() {
+  await load()
+  const owedBy = new Map()
+  for (const m of manifests.values()) {
+    if (m.status !== 'ready') continue
+    for (const entry of m.repos) {
+      const mark = m.envOwed?.[entry.id]
+      if (mark?.down) owedBy.set(entry.id, [...(owedBy.get(entry.id) || []), { m, entry, mark }])
+    }
+  }
+  await Promise.all(
+    [...owedBy].map(async ([repoId, owed]) => {
+      const recipe = await repoById(repoId)
+      // Gone from Settings, there is no Environment: a block written without it would drop its secrets.
+      if (!recipe) return
+      const reading = envVars(recipe)
+      const failure = await reading.then(() => null, (err) => err)
+      if (failure?.down) return
+      for (const { m, entry, mark } of owed) {
+        // One checkout that cannot be written must not hold up the rest.
+        await writeChatEnv(m, entry, recipe, logger(m.id), () => reading, mark).catch((err) => console.warn(`[outpost] .env.local in ${entry.name} of chat ${m.id} was not written: ${err?.message || err}`))
+      }
+    })
+  )
+}
+
+/** Called from `serve.mjs`: only a running server writes on a timer. Answers its stop. */
+export function startEnvRetry(everyMs = ENV_RETRY_MS) {
+  let busy = false
+  const timer = setInterval(() => {
+    if (busy) return
+    busy = true
+    retryOwedEnv()
+      .catch((err) => console.warn('[outpost] an owed .env.local was not written:', err?.message || err))
+      .finally(() => (busy = false))
+  }, everyMs)
+  timer.unref()
+  return () => clearInterval(timer)
 }
 
 /**
@@ -1330,11 +1840,15 @@ export async function refreshEnvFor(repoId) {
   await load()
   const recipe = await repoById(repoId)
   if (!recipe) return 0
+  // Read once for them all: a failed read is not remembered, so each chat would wait out the outage.
+  let reading
+  const read = () => (reading ||= envVars(recipe))
   let n = 0
   for (const m of manifests.values()) {
     if (m.status !== 'ready') continue
     for (const entry of m.repos.filter((r) => r.id === repoId && !r.oneOff)) {
-      await writeChatEnv(entry, recipe).catch(() => {})
+      const unwritten = await writeChatEnv(m, entry, recipe, undefined, read).catch(() => '')
+      if (unwritten) await logger(m.id)(unwritten)
       n++
     }
   }
@@ -1383,10 +1897,13 @@ export async function snapshotForChat(id, { repo = '', dataset, source = '' }) {
   await log(`Snapshot of ${recipe.name}'s ${dataset}${source ? ` (${source})` : ''} asked for`)
   const r = await takeSnapshot(recipe, dataset, source, { checkoutDir: entry.path, workspaceDir: dirFor(m.id) })
   entry.snapshotVars = { ...(entry.snapshotVars || {}), [r.env]: r.path }
-  await writeChatEnv(entry, recipe, log)
+  const unwritten = await writeChatEnv(m, entry, recipe, log)
+  if (gone(m)) throw new Error('No such workspace')
+  // Said in the tool's answer: not held for a second telling.
+  delete m.envUnread?.[entry.id]
   await write(m)
   await log(`Snapshot of ${r.dataset} from ${r.source} at ${r.path}, scrubbed and ${r.checks} check${r.checks === 1 ? '' : 's'} passed`)
-  return { ...r, repo: entry.name }
+  return { ...r, repo: entry.name, ...(unwritten ? { unwritten } : {}) }
 }
 
 /**
@@ -1578,7 +2095,7 @@ export async function pendingDeletesOf(id) {
 function entriesFor(m, repo) {
   const wanted = String(repo || '').trim().toLowerCase()
   const entries = wanted ? m.repos.filter((r) => r.id === wanted || r.name.toLowerCase() === wanted) : m.repos
-  if (!entries.length) throw new Error(wanted ? `No repo "${repo}" in this chat` : 'This chat has no repo')
+  if (!entries.length) throw new Error(wanted ? `No repo "${repo}" in this chat${m.repos.length ? `, which has ${m.repos.map((r) => r.name).join(' and ')}` : ''}` : 'This chat has no repo')
   return entries
 }
 
@@ -1599,6 +2116,68 @@ async function ensureWorkBranch(m, entry, log) {
   await log(`No work had been started in ${entry.name}; its commits are now on ${branch}`)
 }
 
+/** What a push of this repo does (config.mjs `PUSH_MODES`): its own setting, else the instance-wide default. */
+const pushModeOf = (recipe, settings) => recipe?.push || settings.push.mode
+
+/**
+ * Whether the work branch, the base already merged in, has nothing for a pull request: no file
+ * the base does not have, and none open to bring up to date. Without this a branch whose pull
+ * request was merged is answered GitHub's bare 422, or, squash-merged, gets an empty one.
+ */
+async function nothingToReview(entry) {
+  const [mine, base] = await Promise.all(['HEAD', `origin/${entry.base}`].map((ref) => git(['rev-parse', `${ref}^{tree}`], { cwd: entry.path })))
+  if (mine !== base) return false
+  if (!githubRepoOf(entry.url)) return true
+  // Only a "none for this branch" is none: a lookup that failed may hide an open pull request,
+  // which would then go on offering a change since taken back. The push goes on instead.
+  return githubPull(entry.url, { branch: entry.branch }).then(
+    (pr) => pr.state !== 'open',
+    (err) => Boolean(err.none)
+  )
+}
+
+/**
+ * The base merged into the work branch ahead of a push or Finish. False when the repo takes a
+ * pull request and there is nothing for one, with the branch put back where it was: a merge commit
+ * nothing sends reads as unpushed work, which the delete guard and aging then hold for good.
+ */
+async function mergeForPush(entry, remote, prOnly) {
+  const head = async () => (await git(['rev-parse', 'HEAD'], { cwd: entry.path })).trim()
+  const before = await head()
+  await mergeBase(entry.path, entry.base, remote)
+  const merged = await head()
+  if (!prOnly || !(await nothingToReview(entry))) return true
+  // Not over a commit made while GitHub was asked.
+  if ((await head()) === merged) await git(['reset', '--quiet', '--keep', before], { cwd: entry.path })
+  return false
+}
+
+/**
+ * The pushed work branch's pull request into the base: the open one, which the push has already
+ * updated, else a new one. GitHub is asked for open ones alone (`githubCreatePull`), so a merged
+ * one is never taken for it.
+ */
+async function pullRequestFor(m, entry, { title, body }, log) {
+  const pr = await githubCreatePull(entry.url, { head: entry.branch, base: entry.base, title, body })
+  await log(`${pr.existing ? 'Pull request already open' : 'Opened pull request'} #${pr.number}: ${pr.url}`)
+  entry.pr = { number: pr.number, url: pr.url, at: now() }
+  await noteForReview(m, entry, pr)
+  return pr
+}
+
+/** A pull request opened for a chat, on the server's record for the lane's review (lane-review.md). A run nobody has made a chat has nobody to tell. */
+async function noteForReview(m, entry, pr) {
+  if (pr.existing || (m.routine && !m.routine.promoted)) return
+  try {
+    const recipe = await repoById(entry.id)
+    // Its number means nothing on another address.
+    if (recipe?.reviewChatPulls && recipe.url === entry.url) await noteChatPull({ repo: entry.id, number: pr.number, chat: m.id })
+  } catch (err) {
+    // The pull request is open: what could not be written costs it its review, and the tool's answer nothing.
+    await logger(m.id)(`#${pr.number} was not kept for review: ${err.message}`)
+  }
+}
+
 /**
  * The `push` tool: land a chat's work, the way this repo's setting says (`push`, else the
  * instance-wide default — config.mjs `PUSH_MODES`).
@@ -1606,8 +2185,9 @@ async function ensureWorkBranch(m, entry, log) {
  * Every mode merges the latest base into the work branch first, so the branch is up to date
  * and a conflict shows up here and not on GitHub: a conflict stops the push and names the
  * files, for the session to resolve and push again. Then `main` pushes the branch and lands it
- * on the base, `remote` pushes the branch alone, and `custom` pushes the branch and carries
- * out the owner's steps (`carryOutSteps`). Never a force push, and never a branch but the
+ * on the base, `remote` pushes the branch alone, `pr` pushes it and opens or updates its pull
+ * request, and `custom` pushes the branch and carries out the owner's steps (`carryOutSteps`).
+ * Never a force push, and never a branch but the
  * chat's own work branch, its base, and one a custom setting names. Uncommitted changes
  * refuse it.
  */
@@ -1619,9 +2199,11 @@ export async function pushWork(id, { repo = '' } = {}) {
   const settings = await readSettings()
   const results = []
   const asked = entriesFor(m, repo)
-  // A repo added from an address outside the catalogue is here to be read (`addRepo`).
+  // A repo added from an address outside the catalogue is here to be read (`addRepo`). Refused
+  // only when nothing asked for is pushable: a catalogue entry of the same name beside a one-off
+  // — the repo added by address and then registered — was refused with it (2026-10-29).
   const outside = asked.filter((e) => e.oneOff)
-  if (outside.length && (repo || outside.length === asked.length)) throw new Error(`${outside.map((e) => e.name).join(', ')} is not in Settings › Repos, so it has no push setting — add it there to push it`)
+  if (outside.length === asked.length) throw new Error(`${outside.map((e) => e.name).join(', ')} is not in Settings › Repos, so it has no push setting — add it there to push it`)
   for (const entry of asked.filter((e) => !e.oneOff)) {
     const before = await worktreeStatus(entry.path, entry.base, entry.branch)
     if (!before.exists) throw new Error(`The checkout of ${entry.name} is gone`)
@@ -1636,25 +2218,51 @@ export async function pushWork(id, { repo = '' } = {}) {
       continue
     }
     const recipe = await repoById(entry.id)
-    const mode = recipe?.push || settings.push.mode
+    const mode = pushModeOf(recipe, settings)
     const remote = await remoteFor(recipe || { url: entry.url })
     await log(`Push (${mode}): merging origin/${entry.base} into ${entry.branch}`)
-    await mergeBase(entry.path, entry.base, remote)
-    await pushBranch(entry.path, entry.branch, remote)
+    if (!(await mergeForPush(entry, remote, mode === 'pr'))) {
+      statusCache.delete(entry.path)
+      results.push({ repo: entry.name, branch: entry.branch, nothing: true, reason: `${entry.base} already has everything on ${entry.branch}` })
+      continue
+    }
+    let pushed
+    try {
+      pushed = await pushJudged(m, entry, recipe, remote, [`origin/${entry.base}`])
+    } catch (err) {
+      if (!(err instanceof PushRefused)) throw err
+      // Answered, not thrown: a repo pushed before this one in the same call has landed.
+      statusCache.delete(entry.path)
+      results.push({ repo: entry.name, branch: entry.branch, refused: err.message })
+      continue
+    }
     await log(`Pushed ${entry.branch}`)
     // Every branch this push moved on the remote, in order, for the answer: a repo that ships
     // main and dev together was pushed to main alone, and the answer did not say so (2026-10-05).
     const updated = [entry.branch]
     let did
-    if (mode === 'main') {
-      await pushToBase(entry.path, entry.base, remote)
+    let opened
+    if (mode === 'pr') {
+      // Answered, not thrown, like a refusal: the branch is out, and its build is still watched.
+      opened = await pullRequestFor(m, entry, { title: entry.work || m.name, body: `From the Outpost chat "${m.name}".` }, log).then(
+        (pr) => ({ pr }),
+        async (err) => {
+          await log(`Push (pr): no pull request for ${entry.branch}: ${err.message}`)
+          return { noPr: err.message }
+        }
+      )
+    } else if (mode === 'main') {
+      await pushToBase(entry.path, entry.base, remote, pushed.commit)
       updated.push(entry.base)
       entry.landedAt = now()
       await log(`Landed ${entry.branch} on ${entry.base}`)
     } else if (mode === 'custom') {
       const steps = (recipe?.push === 'custom' ? recipe.pushCustom : settings.push.custom)?.steps || []
+      // A job given the work branch checks it out after this has answered. Held before any step
+      // lands it, so neither a later step failing nor the hourly look takes it from the job.
+      if (steps.some((s) => s.kind === 'jenkins' && JSON.stringify(s.params || {}).includes('$WORK'))) await noteBranches(entry, [entry.branch], { forJob: true })
       try {
-        did = await carryOutSteps(m, entry, steps, remote, log, updated)
+        did = await carryOutSteps(m, entry, recipe, steps, remote, log, updated, pushed)
       } catch (err) {
         // What the steps before the failed one did is on the manifest whatever happens next.
         statusCache.delete(entry.path)
@@ -1662,11 +2270,15 @@ export async function pushWork(id, { repo = '' } = {}) {
         throw err
       }
     }
+    // In `pr` mode its pull request has just been opened: nothing to look at yet.
+    if (mode !== 'pr') await tidy(entry, [entry.branch], log)
     statusCache.delete(entry.path)
+    // The entry's level is the base's, so only a push that moved the base changes it.
+    if (updated.includes(entry.base)) await refreshStandard(entry.id).catch(() => {})
     // Whatever Jenkins job builds what was just pushed reports to this chat (jenkins-results.mjs).
-    const commit = (await git(['rev-parse', 'HEAD'], { cwd: entry.path }).catch(() => '')).trim()
+    const { commit, notes } = pushed
     await watchCommit({ workspaceId: m.id, repoId: entry.id, repoName: entry.name, commit, branch: entry.branch, branches: updated }).catch(() => {})
-    results.push({ repo: entry.name, branch: entry.branch, base: entry.base, mode, commit, updated, ...(did ? { did } : {}) })
+    results.push({ repo: entry.name, branch: entry.branch, base: entry.base, mode, commit, updated, ...(did ? { did } : {}), ...opened, ...notes })
   }
   await write(m)
   return { ok: true, results }
@@ -1683,8 +2295,11 @@ export async function pushWork(id, { repo = '' } = {}) {
  * as main was — "up to date first" for every target, and the only way the push is a
  * fast-forward. Never a force push. A Jenkins job is started on the owner's say-so, which is
  * the setting itself: the chat needs no Jenkins tool of its own for it.
+ *
+ * `pushed` is what the push before the steps judged and sent. A merge here makes a new commit, so
+ * that one is judged in its turn and `pushed` becomes it, keeping what was said of the first.
  */
-async function carryOutSteps(m, entry, steps, remote, log, updated = []) {
+async function carryOutSteps(m, entry, recipe, steps, remote, log, updated, pushed) {
   const did = []
   const name = (b) => (b === '$WORK' ? entry.branch : b === '$MAIN' ? entry.base : b)
   for (const step of steps) {
@@ -1699,9 +2314,15 @@ async function carryOutSteps(m, entry, steps, remote, log, updated = []) {
         }
         if (target !== entry.base && (await remoteHasBranch(entry.path, target, remote))) {
           await mergeBase(entry.path, target, remote)
-          await pushBranch(entry.path, entry.branch, remote)
+          const next = await pushJudged(m, entry, recipe, remote, [`origin/${target}`, `origin/${entry.base}`])
+          Object.assign(pushed, next, { notes: { ...next.notes, ...pushed.notes }, merged: true })
+        } else if (target === entry.base && pushed.merged) {
+          // The other branch's config came in with its merge, and is a change to the base like any other.
+          const again = await gate(m, entry, recipe, [`origin/${entry.base}`])
+          if (again.commit !== pushed.commit) throw new Error('the checkout changed during the push — push again')
+          Object.assign(pushed.notes, { ...again.notes, ...pushed.notes })
         }
-        await pushToBase(entry.path, target, remote)
+        await pushToBase(entry.path, target, remote, pushed.commit)
         if (!updated.includes(target)) updated.push(target)
         if (target === entry.base) entry.landedAt = now()
         did.push(`landed on ${target}`)
@@ -1714,13 +2335,22 @@ async function carryOutSteps(m, entry, steps, remote, log, updated = []) {
           did.push(`no pull request opened — ${from} has nothing ${to} does not already have`)
         } else {
           const pr = await githubCreatePull(entry.url, { head: from, base: to, title: entry.work || m.name, body: `From the Outpost chat "${m.name}".` })
-          if (from === entry.branch) entry.pr = { number: pr.number, url: pr.url, at: now() }
+          if (from === entry.branch) {
+            entry.pr = { number: pr.number, url: pr.url, at: now() }
+            await noteForReview(m, entry, pr)
+          }
           did.push(`${pr.existing ? 'pull request already open' : 'opened pull request'} #${pr.number} (${from} → ${to}): ${pr.url}`)
         }
       } else if (step.kind === 'jenkins') {
         // Its Test checked the job was on the list; the list may have changed since.
         const recipe = await repoById(entry.id)
-        if (!jobAllowed(step.job, recipe?.jenkinsJobs)) throw new Error(`${step.job} is not one of ${entry.name}'s Jenkins jobs any more — add it on the repo's page in Settings › Repos`)
+        // A branch of a multibranch job on the list is covered only when Jenkins answers the index
+        // (`jobAllowed`), and the build below needs it to answer anyway.
+        const index = await jenkinsJobIndex().catch(() => null)
+        if (!jobAllowed(step.job, recipe?.jenkinsJobs, index)) throw new Error(index ? `${step.job} is not one of ${entry.name}'s Jenkins jobs any more — add it on the repo's page in Settings › Repos` : `Jenkins is not answering, so ${step.job} could not be checked against ${entry.name}'s Jenkins jobs`)
+        // Named in the push setting, it starts with nobody asked, whatever its level but `off`.
+        const refused = await pushRefusal(step.job)
+        if (refused) throw new Error(refused)
         const params = Object.fromEntries(Object.entries(step.params || {}).map(([k, v]) => [k, String(v).replaceAll('$WORK', entry.branch).replaceAll('$MAIN', entry.base)]))
         const b = await jenkinsBuild(step.job, params)
         await watchBuild({ workspaceId: m.id, repoId: entry.id, repoName: entry.name, job: step.job, queueUrl: b.queueUrl }).catch(() => {})
@@ -1742,8 +2372,13 @@ async function carryOutSteps(m, entry, steps, remote, log, updated = []) {
  * branch unless the request names another ("open a PR against dev"). The base is merged in
  * and the branch pushed first, as for a push; an open pull request for the branch already is
  * answered rather than duplicated.
+ *
+ * With `app`, a build run's (lane.md): the branch goes up and the pull request opens as that GitHub
+ * App, on the catalogue's address for the repo and nowhere else, and never as the owner; `allow`
+ * is told the branch before anything is pushed, and throws to refuse it. `docsOnly` refuses a branch
+ * that changes more than the docs (docs-hold.mjs).
  */
-export async function openPullRequest(id, { repo = '', base = '', title = '', body = '' } = {}) {
+export async function openPullRequest(id, { repo = '', base = '', title = '', body = '', draft = false } = {}, { app = '', allow = async (_branch, _entry, _remote) => {}, docsOnly = false } = {}) {
   await load()
   const m = manifests.get(id)
   if (!m) throw new Error('No such workspace')
@@ -1758,25 +2393,47 @@ export async function openPullRequest(id, { repo = '', base = '', title = '', bo
   await ensureWorkBranch(m, entry, log)
   const target = String(base || '').trim() || entry.base
   const recipe = await repoById(entry.id)
-  const remote = await remoteFor(recipe || { url: entry.url })
+  if (app && recipe?.url !== entry.url) throw new Error(`${entry.name} is not at the address Settings › Repos has for it, so nothing was pushed`)
+  const remote = app ? await appRemoteFor(app, recipe.url) : await remoteFor(recipe || { url: entry.url })
+  await allow(entry.branch, entry, remote)
   await mergeBase(entry.path, target, remote)
   // A branch with nothing the target lacks has nothing to review, and GitHub answers that
   // with a bare 422. It is what a branch looks like after `push` landed it on main — the first
   // real use of this tool did exactly that — so it is said here, in words.
   const ahead = Number((await git(['rev-list', '--count', `origin/${target}..HEAD`], { cwd: entry.path })).trim())
   if (!ahead) throw new Error(`${entry.branch} has nothing ${target} does not already have — if it was pushed to ${target}, the work has landed and there is nothing to review. Make a commit, or open it against another branch.`)
-  await pushBranch(entry.path, entry.branch, remote)
-  const pr = await githubCreatePull(entry.url, {
-    head: entry.branch,
-    base: target,
-    title: String(title || '').trim() || entry.work || m.name,
-    body: String(body || '').trim() || `From the Outpost chat "${m.name}".`,
-  })
+  if (target !== entry.base) await fetchBranch(entry.path, entry.base, remote)
+  const hold = async (commit) => {
+    const tip = await remoteTip(entry.path, target, remote)
+    return tip ? docsOnlyRefusal(entry.path, commit, tip, target) : `${target} is not on the remote.`
+  }
+  const { notes } = await pushJudged(m, entry, recipe, remote, [...new Set([`origin/${target}`, `origin/${entry.base}`])], docsOnly ? hold : undefined)
+  const open = () =>
+    githubCreatePull(entry.url, {
+      head: entry.branch,
+      base: target,
+      title: String(title || '').trim() || entry.work || m.name,
+      body: String(body || '').trim() || `From the Outpost chat "${m.name}".`,
+      draft,
+    })
+  const pr = await (app ? githubAs(app, open) : open())
   await log(`${pr.existing ? 'Pull request already open' : 'Opened pull request'} #${pr.number} (${entry.branch} → ${target}): ${pr.url}`)
   entry.pr = { number: pr.number, url: pr.url, at: now() }
   statusCache.delete(entry.path)
   await write(m)
-  return { ok: true, repo: entry.name, branch: entry.branch, base: target, pr }
+  await noteForReview(m, entry, pr)
+  return { ok: true, repo: entry.name, branch: entry.branch, base: target, pr, ...notes }
+}
+
+/** A lane run's checkout goes into another branch from now on: what it stood on was merged (lane-run.mjs `onBase`). */
+export async function setWorkBase(id, base) {
+  await load()
+  const m = manifests.get(id)
+  const entry = m?.repos?.[0]
+  if (!entry) throw new Error('No such workspace')
+  entry.base = base
+  statusCache.delete(entry.path)
+  await write(m)
 }
 
 /** The one checkout a tool is for: the one named, or the chat's only one. */
@@ -1906,10 +2563,54 @@ export async function githubRepoFor(id, repo = '') {
 }
 
 /**
+ * The `repo_settings` tool: what Settings › Repos holds for one of this chat's repos
+ * (repo-settings.mjs). Only a repo open in the chat. Each blank field's fallback is resolved here,
+ * with the code that acts on it, so the answer cannot name one that is not in use.
+ */
+export async function repoSettings(id, { repo = '' } = {}) {
+  await load()
+  const m = manifests.get(id)
+  if (!m) throw new Error('No such workspace')
+  // A repo added by address and registered since is in the chat twice by one name; the entry
+  // from the catalogue is the one with settings.
+  const listed = repo ? entriesFor(m, repo).filter((e) => !e.oneOff) : []
+  const entry = listed.length === 1 ? listed[0] : oneEntry(m, repo)
+  if (entry.oneOff) return `${entry.name} is not in Settings › Repos — it was added to be read, so it has no settings there`
+  // No file's own error goes to the chat: one about JSON that will not parse quotes it.
+  const recipe = await repoById(entry.id).catch(() => {
+    throw new Error('Settings › Repos could not be read')
+  })
+  if (!recipe) return `${entry.name} was removed from Settings › Repos after this chat opened it, so it has no settings there`
+  const settings = await readSettings().catch(() => {
+    throw new Error('Outpost’s settings could not be read')
+  })
+  return describeRepo(recipe, {
+    push: pushModeOf(recipe, settings),
+    pushCustom: settings.push.custom,
+    permissionMode: permissionModeFor({}, recipe, DEFAULT_PERMISSION_MODE),
+    baseBranch: await trunkOf(recipe).catch(() => ''),
+    tools: DEFAULT_TOOLS,
+    jenkinsWake: wakeRuleOf(recipe),
+    containerImage: recipe.containerImage ? '' : (await baseImageSpec(recipe.packages)).tag,
+    savedSecrets: await listSecrets().then(
+      (all) => new Set(all.filter((s) => s.kind === 'token').map((s) => s.name)),
+      () => null
+    ),
+  })
+}
+
+/** A head judged at its merge that changes the config it was judged by: the lines, by repo and sha. */
+const configInHead = new Map()
+
+/**
  * The `github_merge_pull_request` tool: merge a pull request on one of this chat's repos — the
- * one it opened unless a number is given — once the person says yes (`ask`). GitHub holds the
- * branch protection, required reviews and checks, and its refusal is answered as it gave it.
- * The base is fetched after, and a merge of this chat's own branch counts as landing it; the
+ * one it opened unless a number is given — once the person says yes (`ask`). One that goes into the
+ * branch of another open pull request is refused, naming the one to merge first (`mergeBlocked`). A head that has not
+ * passed the repo standard is refused before they are asked (`mergeRefusal`, which judges one
+ * with no status yet), as is one the repo's pull request job has not passed (`prBuildRefusal`), and the merge is of that commit alone. A pass judged here is posted only
+ * after the yes, just before the merge: on an unapproved pull request, automerge could use it.
+ * GitHub holds the branch protection, required reviews and checks, and its
+ * refusal is answered as it gave it. The base is fetched after, and a merge of this chat's own branch counts as landing it; the
  * merge commit is watched for a Jenkins build as a push's is.
  */
 export async function mergePullRequest(id, { repo = '', number = 0, method = '' } = {}, ask) {
@@ -1922,15 +2623,58 @@ export async function mergePullRequest(id, { repo = '', number = 0, method = '' 
   if (pr.state === 'merged') return { ok: true, already: true, pr }
   if (pr.state !== 'open') throw new Error(`#${pr.number} is ${pr.state}`)
   if (pr.draft) throw new Error(`#${pr.number} is a draft — mark it ready for review on GitHub first`)
+  // Before what it conflicts with: in a stack that is told of the one it stands on.
+  const inCatalogue = await repoById(entry.id)
+  const blocked = await mergeBlocked(entry.url, pr, inCatalogue ? await trunkOf(inCatalogue).catch(() => entry.base) : entry.base)
+  if (blocked) throw new Error(blocked)
   if (pr.mergeable === false) throw new Error(`#${pr.number} conflicts with ${pr.base} — call pull, resolve, commit and push, then merge`)
-  const answer = await ask(`Merge pull request #${pr.number} "${pr.title}" (${pr.head} → ${pr.base}) on ${entry.name}?`, `merge #${pr.number}`)
+  // Kept past the call: a retry finds the status posted, and its question must say this still.
+  const key = `${entry.url}\n${pr.headSha}`
+  // A pass judged here and not yet posted.
+  let unposted = null
+  const judgeHead = async (sha) => {
+    const recipe = await repoById(entry.id)
+    // The status must land on the repo whose pull request is merged.
+    if (!recipe || repoKey(recipe.url) !== repoKey(entry.url)) throw new Error(`Settings › Repos no longer has ${entry.name} at this chat’s address`)
+    const { mirror, verdict } = await judgePushed(recipe, sha)
+    // The pull request brings the config it is judged by, so a change to it is the person's to see.
+    const tip = `origin/${pr.base}`
+    const forked = (await git(['merge-base', tip, sha], { cwd: mirror })).trim()
+    const changed = await configChange(mirror, sha, [forked, tip])
+    if (changed) configInHead.set(key, changed)
+    else configInHead.delete(key)
+    if (verdict.ok) unposted = { url: recipe.url, verdict }
+    else await postVerdict(recipe.url, sha, verdict)
+    return verdict
+  }
+  const standard = async () => {
+    unposted = null
+    const why = (await mergeRefusal(entry.url, pr, entry.branch, judgeHead)) || (await prBuildRefusal(await repoById(entry.id), pr))
+    if (why) throw new Error(why)
+  }
+  await standard()
+  const lines = configInHead.get(key)
+  const changes = lines ? `\nThis pull request changes .outpost/standard.json, which it was judged by:\n${lines.join('\n')}` : ''
+  const judged = unposted ? `\nIts head ${pr.headSha.slice(0, 7)} has no outpost/standard status. Judged now: ${statusSummary(unposted.verdict)}. Outpost posts that on it if you say yes.` : ''
+  const answer = await ask(`Merge pull request #${pr.number} "${pr.title}" (${pr.head} → ${pr.base}) on ${entry.name}?${judged}${changes}`, `merge #${pr.number}`)
   if (answer !== true) return { ok: false, refused: answer }
+  // The question can wait for hours, and the same commit can be judged again meanwhile.
+  await standard()
+  if (unposted) {
+    await postVerdict(unposted.url, pr.headSha, unposted.verdict).catch((err) => {
+      throw new Error(`#${pr.number} was not merged: its head ${pr.headSha.slice(0, 7)} passes the repo standard, and GitHub would not take the outpost/standard status: ${err.message}. Try again in a minute.`)
+    })
+  }
   const done = await githubMergePull(entry.url, pr.number, { method, sha: pr.headSha })
   const log = logger(m.id)
   await log(`Merged pull request #${pr.number} (${pr.head} → ${pr.base}) by ${done.method}`)
   const recipe = await repoById(entry.id)
-  await fetchBranch(entry.path, pr.base, await remoteFor(recipe || { url: entry.url })).catch(() => {})
+  // `remoteFor` inside the chain: a key that cannot be read must not fail a merge already made.
+  await remoteFor(recipe || { url: entry.url })
+    .then((remote) => fetchBranch(entry.path, pr.base, remote))
+    .catch((err) => log(`Not fetched after the merge: ${err?.message || err}`))
   if (pr.head === entry.branch && pr.base === entry.base) entry.landedAt = now()
+  if (!pr.fork) await tidy(entry, [pr.head], log)
   await watchCommit({ workspaceId: m.id, repoId: entry.id, repoName: entry.name, commit: done.sha, branch: pr.base, branches: [pr.base] }).catch(() => {})
   statusCache.delete(entry.path)
   await write(m)
@@ -1948,7 +2692,7 @@ export async function mergePullRequest(id, { repo = '', number = 0, method = '' 
  * of the two, never both.
  */
 export const WORK_RULE =
-  "This chat's repo checkouts start at the latest commit of their main branch, on no branch of their own. Before your first change in a checkout, call Outpost's `start_work` tool, and again when you move on to different work; commit on the branch it makes, and do not create or switch branches yourself. To ship, commit and call Outpost's `push` tool, never `git push`, or `github_open_pull_request` for a pull request. Bring in main or another branch with `pull`; `git fetch` and `git pull` hold no credential here. Commit often, each step that stands on its own, but push only when the whole piece of work, or a whole section of it, is finished and verified, or when the person asks: a push can start a build and a deploy, so a fix found along the way goes out with the section's push rather than on its own. Keep scratch files in the checkout's `temp/`, which git ignores, and leave them there: they last the chat, handoffs included."
+  "This chat's repo checkouts start at the latest commit of their main branch, on no branch of their own. Before your first change in a checkout, call Outpost's `start_work` tool, and again when you move on to different work; commit on the branch it makes, and do not create or switch branches yourself. To ship, commit and call Outpost's `push` tool, never `git push`, or `github_open_pull_request` for a pull request. Bring in main or another branch with `pull`; `git fetch` and `git pull` hold no credential here. Commit often, each step that stands on its own, but push only when the whole piece of work, or a whole section of it, is finished and verified, or when the person asks: a push can start a build and a deploy, so a fix found along the way goes out with the section's push rather than on its own. Check `repo_settings` before asking the person about a repo's settings. Keep scratch files in the checkout's `temp/`, which git ignores, and leave them there: they last the chat, handoffs included."
 
 /**
  * Told to a session at launch, and again on every restart, only when its chat declares ports
@@ -1980,7 +2724,7 @@ structured.setBeforeLaunch(refreshPolicies)
  */
 async function writePolicies(m, bashFree, entries = m.repos) {
   const allow = [...toolRulesFor([...m.tools, ...ownGroups(m)])]
-  const deny = []
+  const deny = readOnlyRun(m) ? [...READ_ONLY_DENY] : []
   for (const entry of entries) {
     const recipe = await repoById(entry.id)
     allow.push(...(recipe?.allow || []))
@@ -2015,7 +2759,8 @@ async function refreshPolicies(id) {
  * base to it (`push`) or open a pull request (`pr`). The explicit act the plan asks for — a
  * chat works on its own branch and nothing lands on `main` or `dev` until a person presses
  * this (docs/proposals/harness.md). Refused with the reason while there is uncommitted work
- * or nothing to land; a merge conflict is left for the chat to resolve.
+ * or nothing to land; a merge conflict is left for the chat to resolve. In a repo set to `pr`,
+ * either button opens a pull request: nothing here moves its base.
  */
 export async function finishWorkspaceRepo(id, repoId, mode) {
   await load()
@@ -2026,6 +2771,9 @@ export async function finishWorkspaceRepo(id, repoId, mode) {
   const recipe = await repoById(entry.id)
   const remote = await remoteFor(recipe || { url: entry.url })
   const log = logger(m.id)
+  // Held here and not by the page's buttons: a tab drawn before the setting still asks for `push`.
+  const prOnly = pushModeOf(recipe, await readSettings()) === 'pr'
+  if (prOnly) mode = 'pr'
   if (entry.oneOff) return { ok: false, error: `${entry.name} is not in Settings › Repos — it was added to be read, so it is not pushed` }
   if (!entry.branch) return { ok: false, error: `No work has been started in ${entry.name} — there is no branch to finish` }
   const before = await worktreeStatus(entry.path, entry.base, entry.branch)
@@ -2033,31 +2781,47 @@ export async function finishWorkspaceRepo(id, repoId, mode) {
   if (!before.clean) return { ok: false, error: `${before.changed} uncommitted change${before.changed === 1 ? '' : 's'} — commit or discard them in the chat first` }
   if (!before.ahead && !before.behind) return { ok: false, error: `Nothing on ${entry.branch} that ${entry.base} does not have` }
   await log(`Finish (${mode}): merging origin/${entry.base} into ${entry.branch}`)
-  await mergeBase(entry.path, entry.base, remote)
-  await pushBranch(entry.path, entry.branch, remote)
-  await log(`Pushed ${entry.branch}`)
-  statusCache.delete(entry.path)
-  if (mode === 'pr') {
-    const pr = await githubCreatePull(entry.url, { head: entry.branch, base: entry.base, title: m.name, body: m.prompt ? `From the Outpost chat "${m.name}".\n\n${m.prompt}` : `From the Outpost chat "${m.name}".` })
-    await log(`${pr.existing ? 'Pull request already open' : 'Opened pull request'} #${pr.number}: ${pr.url}`)
-    entry.pr = { number: pr.number, url: pr.url, at: now() }
-    await write(m)
-    return { ok: true, mode, branch: entry.branch, pr }
+  if (!(await mergeForPush(entry, remote, prOnly))) {
+    statusCache.delete(entry.path)
+    return { ok: false, error: `${entry.base} already has everything on ${entry.branch}` }
   }
-  await pushToBase(entry.path, entry.base, remote)
+  let pushed
+  try {
+    pushed = await pushJudged(m, entry, recipe, remote, [`origin/${entry.base}`])
+  } catch (err) {
+    if (err instanceof PushRefused) return { ok: false, error: err.message }
+    throw err
+  } finally {
+    statusCache.delete(entry.path)
+  }
+  await log(`Pushed ${entry.branch}`)
+  if (mode === 'pr') {
+    const pr = await pullRequestFor(m, entry, { title: m.name, body: m.prompt ? `From the Outpost chat "${m.name}".\n\n${m.prompt}` : `From the Outpost chat "${m.name}".` }, log)
+    await write(m)
+    return { ok: true, mode, branch: entry.branch, pr, ...pushed.notes }
+  }
+  await pushToBase(entry.path, entry.base, remote, pushed.commit)
   await log(`Fast-forwarded ${entry.base} to ${entry.branch}`)
   entry.landedAt = now()
+  await tidy(entry, [entry.branch], log)
   await write(m)
   statusCache.delete(entry.path)
-  return { ok: true, mode, branch: entry.branch, base: entry.base }
+  await refreshStandard(entry.id).catch(() => {})
+  return { ok: true, mode, branch: entry.branch, base: entry.base, ...pushed.notes }
 }
 
 /**
  * Every write dataset this workspace holds a folder for, sent back to its source as
- * `data_publish` would. Answers what could not be, one `<repo>'s <dataset> (<why>)` each.
+ * `data_publish` would, but pulling nothing in (`sendOnly`): the copy is about to go. Answers
+ * `failed`, what could not be sent, one `<repo>'s <dataset> (<why>)` each — a clash among them:
+ * it is the one change a publish never sends, so deleting the copy would lose it, and that
+ * happened on a timer until 2026-11-22. And `left`, the files this chat removed that stay on the
+ * source: a removal needs the person's yes, which a delete cannot ask for, and the originals are
+ * still there, so nothing is lost; the caller says so instead of refusing.
  */
 async function publishBeforeDelete(m) {
   const failed = []
+  const left = []
   for (const entry of m.repos.filter((r) => !r.oneOff)) {
     const recipe = await repoById(entry.id)
     if (!recipe) continue
@@ -2066,14 +2830,16 @@ async function publishBeforeDelete(m) {
     for (const ds of manifest.datasets.filter((d) => d.access === 'write')) {
       if (!(await fsp.stat(path.join(dirFor(m.id), 'data', recipe.id, ds.name)).catch(() => null))) continue
       try {
-        const r = await publishWrite(recipe, ds.name, dirFor(m.id))
+        const r = await publishWrite(recipe, ds.name, dirFor(m.id), '', { sendOnly: true })
         if (r.partial) failed.push(`${entry.name}'s ${ds.name} (${r.errors[0] || 'rsync could not send everything'})`)
+        if (r.clashes.length) failed.push(`${entry.name}'s ${ds.name} (${r.clashes.length} file${r.clashes.length === 1 ? '' : 's'} changed here and there since, e.g. ${r.clashes[0]}: merge each from .theirs-${ds.name}, then publish)`)
+        if (r.pending.length) left.push(`${entry.name}'s ${ds.name}: ${r.pending.length} file${r.pending.length === 1 ? '' : 's'} this chat removed stay on the source`)
       } catch (err) {
         failed.push(`${entry.name}'s ${ds.name} (${err?.message || err})`)
       }
     }
   }
-  return failed
+  return { failed, left }
 }
 
 /**
@@ -2134,8 +2900,23 @@ export async function heldWorkOf(id) {
  */
 export async function sweepWorktrees() {
   await load()
+  // A workspaces folder that cannot be listed, or a store that is not mounted, is not one with
+  // nothing in it: read as empty, every checkout's entry would be removed as gone, and every
+  // checkout left pointing at nothing.
+  try {
+    await storeReady(WORKSPACES_DIR)
+    await fsp.readdir(WORKSPACES_DIR)
+  } catch (err) {
+    return [{ mirror: '', error: `the workspaces folder cannot be listed, so nothing was swept: ${String(err?.message || err)}` }]
+  }
   const names = (await fsp.readdir(MIRRORS_DIR).catch(() => [])).filter((n) => n.endsWith('.git')).sort()
-  const keep = async (id) => manifests.has(id) || (await fsp.stat(path.join(dirFor(id), MANIFEST)).then(() => true, () => false))
+  // Only "no such file" lets a workspace go; any other failure to look keeps it.
+  const keep = async (id) =>
+    manifests.has(id) ||
+    (await fsp.stat(path.join(dirFor(id), MANIFEST)).then(
+      () => true,
+      (err) => err?.code !== 'ENOENT'
+    ))
   const out = []
   for (const name of names) {
     const mirror = path.join(MIRRORS_DIR, name)
@@ -2147,6 +2928,17 @@ export async function sweepWorktrees() {
     }
   }
   return out
+}
+
+/**
+ * Whether the remote has what a checkout committed, by its own branch and base (`status`, its
+ * `worktreeStatus`) or anywhere else (`remoteHasWork`): what the delete guard and the unpushed chip
+ * both go by. Says nothing of uncommitted changes. Throws when git gives no answer.
+ */
+export async function landed(entry, status) {
+  if (status.pushed) return true
+  const main = (await repoById(entry.id))?.baseBranch || (await defaultBranch(mirrorPath(entry.id)).catch(() => ''))
+  return remoteHasWork(entry.path, { given: entry.commit, bases: [entry.branch, entry.base, main] })
 }
 
 /**
@@ -2164,7 +2956,7 @@ export async function deleteWorkspace(id, { force = false, endSession } = {}) {
     for (const entry of m.repos) {
       const s = await worktreeStatus(entry.path, entry.base, entry.branch)
       if (s.exists && s.broken) return { ok: false, error: `${entry.name}'s checkout is no longer a git repo. Look inside it first, or delete anyway.` }
-      if (s.exists && (!s.clean || !s.pushed)) {
+      if (s.exists && (!s.clean || !(await landed(entry, s).catch(() => false)))) {
         const why = !s.clean ? `${s.changed} uncommitted change${s.changed === 1 ? '' : 's'}` : 'commits that are not pushed'
         return { ok: false, error: `${entry.name} has ${why}. Push the branch first, or delete anyway.` }
       }
@@ -2174,7 +2966,7 @@ export async function deleteWorkspace(id, { force = false, endSession } = {}) {
   // After the session has stopped, so nothing it writes last is left behind. A write dataset's
   // folder is outside every checkout, so the git guard above never saw it: a chat's run output
   // went with its workspace, never published (2026-10-05).
-  const unpublished = await publishBeforeDelete(m)
+  const { failed: unpublished, left } = await publishBeforeDelete(m)
   if (!force && unpublished.length) return { ok: false, error: `Could not publish ${unpublished.join('; ')}. Publish it first, or delete anyway.` }
   // A container whose unit was stopped hard can be left behind stopped; the workspace's go with
   // it, and are gone before the folder is — see removeContainers.
@@ -2186,12 +2978,19 @@ export async function deleteWorkspace(id, { force = false, endSession } = {}) {
     await removeContainerFiles(path.join(dirFor(id), 'home'))
   }
   for (const entry of m.repos) {
-    const s = await worktreeStatus(entry.path, entry.base, entry.branch).catch(() => ({ pushed: false }))
-    await removeWorktree(mirrorPath(entry.id), entry.path, entry.branch, { deleteBranch: Boolean(s.pushed) }).catch(() => {})
+    const pushed = await worktreeStatus(entry.path, entry.base, entry.branch).then((s) => landed(entry, s)).catch(() => false)
+    await removeWorktree(mirrorPath(entry.id), entry.path, entry.branch, { deleteBranch: pushed }).catch(() => {})
     statusCache.delete(entry.path)
+    // The workspace's log goes with it.
+    if (!entry.oneOff) await tidy(entry, [entry.branch, ...(entry.earlier || [])], async (line) => console.warn(`[outpost] ${m.name}: ${line}`))
   }
-  await removeTree(dirFor(id))
-  manifests.delete(id)
+  removing.add(id)
+  try {
+    await removeTree(dirFor(id))
+    manifests.delete(id)
+  } finally {
+    removing.delete(id)
+  }
   // A question about its deletions has nothing left to act on.
   if (armed.has(id)) {
     structured.withdraw(id, armed.get(id).id)
@@ -2200,7 +2999,7 @@ export async function deleteWorkspace(id, { force = false, endSession } = {}) {
   await revokeMcpTokens(id).catch(() => {})
   // The sessions this workspace carried have nothing left to resume into (launchers.md).
   await structured.forgetWorkspace(id).catch(() => {})
-  return { ok: true }
+  return { ok: true, ...(left.length ? { left } : {}) }
 }
 
 /**
@@ -2232,7 +3031,7 @@ export async function retryWorkspace(id) {
   for (const entry of m.repos) {
     const recipe = await repoById(entry.id)
     if (!recipe) return { ok: false, error: `${entry.name} is no longer in the catalogue` }
-    repos.push({ recipe, base: entry.base })
+    repos.push({ recipe, base: entry.base, branch: entry.resume || '' })
   }
   for (const entry of m.repos) {
     // A checkout with no branch is a worktree all the same, and the mirror has to forget it or
@@ -2243,6 +3042,11 @@ export async function retryWorkspace(id) {
     entry.branch = ''
     entry.data = undefined
   }
+  // Preparation writes each file again, and marks again the ones it cannot.
+  delete m.envUnread
+  delete m.envOwed
+  delete m.envWritten
+  delete m.cutOff
   await revokeMcpTokens(id).catch(() => {})
   m.status = 'preparing'
   m.step = 'Starting again'
@@ -2287,30 +3091,18 @@ async function restartFailed(m) {
 }
 
 /**
- * What a chat may do with Jenkins: `{ jobs, repos }` — every job its repos' settings name
- * (`jenkinsJobs`), and those repos as the catalogue has them, for asking which of them a job
- * builds. Read at the moment of the call, so a change in Settings reaches a running chat. A
- * repo added from an address outside the catalogue counts for neither.
+ * The chat's repos as the catalogue has them, `{ repos }`: the default repo of a Jenkins job it
+ * makes (`mayChangeJobs`). A repo added from an address outside the catalogue does not count.
+ * Which jobs it may start is each job's level (jenkins-levels.ts), not its repos'.
  */
 export async function jenkinsAccessFor(id) {
   await load()
-  const m = manifests.get(id)
-  if (!m) return { jobs: [], readable: [], repos: [], unattended: true }
-  const jobs = new Set()
-  const readable = new Set()
   const repos = []
-  for (const entry of m.repos.filter((r) => !r.oneOff)) {
+  for (const entry of (manifests.get(id)?.repos || []).filter((r) => !r.oneOff)) {
     const recipe = await repoById(entry.id)
-    if (!recipe) continue
-    repos.push(recipe)
-    for (const j of recipe.jenkinsJobs || []) jobs.add(j)
-    // A job whose failures the repo watches is one its chats must be able to read — the chat
-    // started to find out why it failed, first — whatever its builds check out.
-    for (const j of recipe.jenkinsFailureChats || []) readable.add(j)
+    if (recipe) repos.push(recipe)
   }
-  // Nobody to ask: a routine's run never waits on a prompt (routines.md), nor a chat told
-  // never to ask.
-  return { jobs: [...jobs], readable: [...readable], repos, unattended: unattended(m) }
+  return { repos }
 }
 
 /**
@@ -2329,9 +3121,8 @@ export async function hostsFor(id) {
 
 /**
  * What a routine made from this chat starts from (routines.md): its catalogue repos at their
- * bases, its model, and whether anybody is there to be asked — the same test as
- * `jenkinsAccessFor`, so a routine's run, which never waits on a prompt, cannot make another
- * routine. A repo added from outside the catalogue is left out: a run starts from the
+ * bases, its model, and whether anybody is there to be asked: a routine's run never waits on a
+ * prompt, so it cannot make another routine. A repo added from outside the catalogue is left out: a run starts from the
  * catalogue, and could not check it out.
  */
 export async function routineContextFor(id) {
@@ -2380,9 +3171,6 @@ export async function runCommitsOf(id, since) {
   return out
 }
 
-/** The jobs alone (`jenkinsAccessFor`). */
-export const jenkinsJobsFor = async (id) => (await jenkinsAccessFor(id)).jobs
-
 /** Stamp a manifest with what aging decided: `aged` (when its session was ended) or `kept` (why it stays). */
 export async function markWorkspace(id, fields) {
   await load()
@@ -2408,10 +3196,21 @@ export async function promoteRun(id, fields = {}) {
   const recipe = m.repos[0] ? await repoById(m.repos[0].id) : null
   let mode = permissionModeFor({}, recipe, DEFAULT_PERMISSION_MODE)
   if (mode === 'dontAsk') mode = DEFAULT_PERMISSION_MODE !== 'dontAsk' && CLI_MODES.has(DEFAULT_PERMISSION_MODE) ? DEFAULT_PERMISSION_MODE : FALLBACK_MODE
+  const built = laneRun(m)
   m.routine = { ...m.routine, ...fields, promoted: true }
   m.permissionMode = mode
   await write(m)
-  const switched = await structured.switchMode(id, mode)
+  // A build run may be mid-turn: its session ends before its chat has `push`, not after.
+  const early = built ? await structured.switchMode(id, mode) : null
+  if (early && !early.ok) {
+    await logger(id)(`Promoted to a chat, but its session did not stop, so it has no more tools than its run had: ${early.error}`)
+    return { mode, ended: early.ended }
+  }
+  // Before the session ends, so the resume lists them: a routine that says `changesMonarchInChat`
+  // lets the chat change Monarch now that someone is watching, each change asked. The token
+  // decides, not this manifest, which the run could have written (integrations-monarch.md).
+  if (await promoteMcpToken(id).catch(() => false)) await logger(id)('Promoted to a chat: it may now change Monarch, each change asked')
+  const switched = early || (await structured.switchMode(id, mode))
   if (!switched.ok) await logger(id)(`Promoted to a chat, but its session did not stop: ${switched.error}`)
   // Watched now, so what its publish left to confirm can be asked (after the switch, whose
   // restart denies what stands; a standing question survives it, but there is no need to lean on that).

@@ -3,6 +3,24 @@
  */
 import { addSecret, removeSecret } from '../../api.js'
 import { escape } from './escape.js'
+import { INTEGRATIONS, providersSetUp } from './integrations.js'
+
+const providerName = (id) => INTEGRATIONS.find((i) => i.id === id)?.name || id
+
+const MADE = /^(jenkins-notify|monarch-oauth|google-oauth)$|^trigger-/
+
+/**
+ * What a token's line says of it. One a provider keeps names the provider, project and key. Once a
+ * provider is set up a typed one says it was entered; with none, the list reads as it always did.
+ * Nobody types what Outpost makes or renews itself (`MADE`): the Jenkins notify token, each call
+ * trigger's (`trigger-<name>`) and the Monarch and Google sign-ins. A hint of words, as ntfy's is,
+ * claims no ending.
+ */
+function tokenLine(s, providers) {
+  if (s.ref) return `${escape(providerName(s.ref.provider))} — ${escape(s.hint)}`
+  if (providers && !MADE.test(s.name)) return `Entered — ${s.hint.startsWith('…') ? 'ending ' : ''}${escape(s.hint)}`
+  return `token · ${escape(s.hint)}`
+}
 
 export const html = `
         <section class="group" id="g-secrets">
@@ -17,6 +35,7 @@ export const html = `
           </div>
           <textarea class="input mono" name="secret-value" rows="3" hidden placeholder=""></textarea>
           <div class="row" hidden data-secret-confirm><button class="btn primary" data-secret="save">Save</button><button class="btn ghost" data-secret="cancel">Cancel</button></div>
+          <div class="row lock-confirm" hidden><label class="sub grow"><span>This changes a locked variable — your Outpost password to confirm</span><input class="input" name="lockPassword" type="password" autocomplete="current-password" /></label><button class="btn" data-secret="unlock">Confirm</button></div>
           <div class="state" data-state="off"></div>
         </section>`
 
@@ -24,7 +43,6 @@ export const methods = {
   setSecrets(secrets) {
     this.secrets = secrets
     this.paintSecrets()
-    if (this.integrations) this.setIntegrations(this.integrations)
     this.paintHostKeyChoices()
   },
 
@@ -34,11 +52,12 @@ export const methods = {
       el.innerHTML = `<div class="why">Nothing yet. Make an access key so this Outpost can reach your machines and GitHub.</div>`
       return
     }
+    const providers = providersSetUp(this.integrations).length > 0
     el.innerHTML = this.secrets
       .map(
         (s) =>
           `<div class="secret">` +
-          `<div class="row between"><span class="who"><b>${escape(s.name)}</b><small>${s.kind === 'ssh-key' ? (s.generated ? 'access key · made here' : 'access key · pasted') : 'token'} · ${escape(s.hint)}${s.fingerprint ? ` · ${escape(s.fingerprint)}` : ''}</small></span>` +
+          `<div class="row between"><span class="who"><b>${escape(s.name)}</b><small>${s.kind === 'app-key' ? 'GitHub App’s key · made by GitHub' : s.kind === 'provider-login' ? `Infisical’s login · ${escape(s.hint)}` : s.kind === 'ssh-key' ? `${s.generated ? 'access key · made here' : 'access key · pasted'} · ${escape(s.hint)}` : tokenLine(s, providers)}${s.fingerprint ? ` · ${escape(s.fingerprint)}` : ''}</small></span>` +
           `<span class="row">${s.publicKey ? `<button class="btn sm" data-secret="copy" data-name="${escape(s.name)}">Copy public key</button>` : ''}<button class="btn sm ghost danger" data-secret="remove" data-name="${escape(s.name)}">Remove</button></span></div>` +
           (s.publicKey ? `<pre class="pubkey">${escape(s.publicKey)}</pre>` : '') +
           `</div>`
@@ -57,6 +76,55 @@ export const methods = {
       state.textContent = text
     }
     let mode = ''
+    // A locked variable's secret is refused until the owner's password comes with it (setup.md):
+    // the change is kept here, and Confirm sends the same one again.
+    const lock = g.querySelector('.lock-confirm')
+    const password = g.querySelector('input[name=lockPassword]')
+    let pending = null
+    const unlock = () => {
+      pending = null
+      lock.hidden = true
+      password.value = ''
+    }
+    const change = async (send, given) => {
+      try {
+        await send(given)
+        say('')
+        unlock()
+      } catch (err) {
+        if (/locked variable/i.test(err.message || '')) {
+          pending = send
+          lock.hidden = false
+          password.value = ''
+          password.focus()
+        }
+        throw err
+      }
+    }
+    password.addEventListener('keydown', (e) => e.key === 'Enter' && g.querySelector('[data-secret=unlock]').click())
+    // `addToken` replaces an entry whole: typing over a key a provider keeps says so first.
+    let warned = false
+    const warnOver = () => {
+      const over = mode === 'token' && (this.secrets || []).find((s) => s.ref && s.name === name.value)
+      if (over) say(`Saving replaces the key ${over.name} reads from ${providerName(over.ref.provider)} (${over.hint}).`)
+      else if (warned) say('')
+      warned = Boolean(over)
+    }
+    name.addEventListener('input', warnOver)
+    const hideValue = () => {
+      mode = ''
+      value.hidden = true
+      value.value = ''
+      confirm.hidden = true
+    }
+    // Makes or saves one secret, with the name and value as they were when it was asked for.
+    const add = (action, as, text, done) => async (given) => {
+      const res = await addSecret(action, as, text, given)
+      this.setSecrets(res.secrets || [])
+      this.paintAuthChoices(this.$('.cat-form select[name=auth]').value)
+      name.value = ''
+      done(res.secret.name)
+    }
     g.addEventListener('click', async (e) => {
       const b = e.target.closest('button[data-secret]')
       if (!b) return
@@ -64,34 +132,28 @@ export const methods = {
       try {
         if (act === 'generate') {
           b.disabled = true
-          const res = await addSecret('generate', name.value)
-          this.setSecrets(res.secrets || [])
-          this.paintAuthChoices(this.$('.cat-form select[name=auth]').value)
-          name.value = ''
-          this.onToast(`Key ${res.secret.name} generated — copy its public half where it needs to go`)
-          say('')
+          await change(add('generate', name.value, '', (made) => this.onToast(`Key ${made} generated — copy its public half where it needs to go`)))
         } else if (act === 'token' || act === 'key') {
           mode = act
           value.hidden = false
           value.placeholder = act === 'token' ? 'the token' : '-----BEGIN OPENSSH PRIVATE KEY-----'
           confirm.hidden = false
           value.focus()
+          warnOver()
         } else if (act === 'cancel') {
-          mode = ''
-          value.hidden = true
-          value.value = ''
-          confirm.hidden = true
+          hideValue()
+          unlock()
+          say('')
         } else if (act === 'save') {
           b.disabled = true
-          const res = await addSecret(mode, name.value, value.value)
-          this.setSecrets(res.secrets || [])
-          this.paintAuthChoices(this.$('.cat-form select[name=auth]').value)
-          name.value = ''
-          value.value = ''
-          value.hidden = true
-          confirm.hidden = true
-          this.onToast(`${res.secret.name} saved`)
-          say('')
+          await change(add(mode, name.value, value.value, (saved) => {
+            hideValue()
+            this.onToast(`${saved} saved`)
+          }))
+        } else if (act === 'unlock') {
+          if (!pending || !password.value) return
+          b.disabled = true
+          await change(pending, password.value)
         } else if (act === 'copy') {
           const s = this.secrets.find((x) => x.name === b.dataset.name)
           if (!s) return
@@ -102,10 +164,13 @@ export const methods = {
             say('Could not reach the clipboard — select the key below and copy it', 'err')
           }
         } else if (act === 'remove') {
-          const res = await removeSecret(b.dataset.name)
-          this.setSecrets(res.secrets || [])
-          this.paintAuthChoices(this.$('.cat-form select[name=auth]').value)
-          this.onToast(`${b.dataset.name} removed`)
+          const gone = b.dataset.name
+          await change(async (given) => {
+            const res = await removeSecret(gone, given)
+            this.setSecrets(res.secrets || [])
+            this.paintAuthChoices(this.$('.cat-form select[name=auth]').value)
+            this.onToast(`${gone} removed`)
+          })
         }
       } catch (err) {
         say(err.message || 'That did not work', 'err')

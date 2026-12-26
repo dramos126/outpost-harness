@@ -1,7 +1,7 @@
 /**
  * The search index: what has been said in every chat, what the CLI remembers per repo, and
- * what each repo's docs say — one full-text index, so "when do we do monthly reviews against
- * prod?" is answered from wherever it was written down.
+ * what each repo's docs say — one full-text index, so "how do we roll back a
+ * deploy?" is answered from wherever it was written down.
  *
  * Node's built-in SQLite with FTS5, in the data dir. Three kinds of row:
  *
@@ -12,7 +12,8 @@
  *           still scrubbed for the shapes of secrets, because a person pastes a token into a
  *           prompt more often than they would like.
  *   memory  one per file under a project's auto-memory folder — which, for a repo with a
- *           mirror, is the folder keyed on the mirror's path (phase 0 results).
+ *           mirror, is the folder keyed on the mirror's path (phase 0 results) — and one per
+ *           topic of the person's own memory (memory/index.mjs).
  *   doc     one per markdown file in a mirror at its base branch: CLAUDE.md, README, docs/.
  *
  * Incremental: a transcript is re-read only when its size or mtime moved, a mirror only when
@@ -25,11 +26,14 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { listRepos } from '../workspaces/catalogue.mjs'
 import { defaultBranch, git, mirrorPath } from '../workspaces/git.mjs'
+import { MEMORY_DIR } from '../memory/index.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DATA_DIR = process.env.OUTPOST_DATA || path.join(here, '..', '..', 'data')
 const DB_FILE = path.join(DATA_DIR, 'search.db')
 const CLI_PROJECTS = path.join(os.homedir(), '.claude', 'projects')
+/** The `project` a row from the person's own topics carries, in place of a CLI project folder. */
+export const TOPIC_PROJECT = 'outpost:topics'
 
 /** A refresh asked for within this long of the last one is answered by the index as it is. */
 const REFRESH_MIN_MS = 30 * 1000
@@ -42,19 +46,26 @@ let refreshing = null
 
 /** The shapes a secret takes in a prompt. Replaced before the text reaches the index. */
 const SECRET_SHAPES = [
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g,
+  /\b(?:ghp|gho|ghu|ghr)_[A-Za-z0-9]{20,}/g,
+  // A GitHub App's installation token, old and new: since 2026 `ghs_<app id>_<a JWT>`.
+  /\bghs_[A-Za-z0-9._-]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   /\bsk-[A-Za-z0-9_-]{20,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\btk_[a-z0-9]{29}\b/g, // ntfy
   /https:\/\/discord(?:app)?\.com\/api\/webhooks\/\S+/g,
+  // A JWT: Home Assistant's long-lived access tokens are one, and so are many others'.
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
   /\b(password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*["']?[^\s"']{6,}/gi,
 ]
 
 export function scrub(text) {
   let out = String(text || '')
-  for (const re of SECRET_SHAPES) out = out.replace(re, (m, key) => (key ? `${key}=[redacted]` : '[redacted]'))
+  // A pattern with no group hands the callback the match's position where the name would be,
+  // which printed as one (`16=[redacted]`): only a string is a name.
+  for (const re of SECRET_SHAPES) out = out.replace(re, (m, key) => (typeof key === 'string' ? `${key}=[redacted]` : '[redacted]'))
   return out
 }
 
@@ -262,6 +273,24 @@ export async function refresh({ force = false } = {}) {
         } catch {
           /* skipped */
         }
+      }
+    }
+    // The person's own topics (memory/index.mjs), as memory rows a search finds like any other;
+    // `project` says they are loadable by name with memory_load.
+    let topics = []
+    try {
+      topics = await fsp.readdir(path.join(MEMORY_DIR, 'topics'))
+    } catch {
+      /* none yet */
+    }
+    for (const name of topics) {
+      if (!name.endsWith('.md')) continue
+      const file = path.join(MEMORY_DIR, 'topics', name)
+      seen.add(file)
+      try {
+        if (await indexMemoryFile(file, TOPIC_PROJECT, d)) changed++
+      } catch {
+        /* skipped */
       }
     }
     let repos = []

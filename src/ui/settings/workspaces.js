@@ -3,7 +3,7 @@
  * the page reaches or acts on, so unseen they live for good (ui-settings.md *Workspaces*).
  *
  * - Without a chat: a ready workspace the roster carries no thread for, which the chat list stops
- *   showing two minutes after its launch (chats.md). Chat 2a862bbc lost its transcript, its
+ *   showing two minutes after its launch (chats.md). One chat lost its transcript, its
  *   thread went with the hook entry, and its workspace could then be deleted only over the API.
  * - Kept: every chat archived, and aging refused the delete (aging.md) — unpushed or uncommitted
  *   work, or a checkout that is no longer a repo. One row per workspace: several archived chats

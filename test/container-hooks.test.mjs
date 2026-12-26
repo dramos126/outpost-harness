@@ -13,7 +13,14 @@ process.env.OUTPOST_DATA = path.join(home, 'data')
 process.env.OUTPOST_SECRETS = path.join(home, '.outpost', 'secrets')
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 
-const { hookScripts } = await import('../server/containers/index.mjs')
+const { hookScripts, podmanArgs } = await import('../server/containers/index.mjs')
+
+test('every container is run unable to gain privileges, before the image name', () => {
+  const args = podmanArgs({ name: 'n', image: 'img', mounts: [], workdir: '/w', passEnv: [] })
+  const at = args.indexOf('no-new-privileges')
+  assert.equal(args[at - 1], '--security-opt')
+  assert.ok(at > 0 && at < args.indexOf('img'))
+})
 
 const file = (rel, text = '') => {
   const p = path.join(home, rel)

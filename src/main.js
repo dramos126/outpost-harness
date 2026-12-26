@@ -26,6 +26,9 @@ import {
   finishWorkspaceRepo,
   pinWorkspace,
   startDefining,
+  appReturn,
+  fetchIntegrations,
+  fetchBuildThread,
 } from './api.js'
 import { showLogin } from './ui/login.js'
 import { Shell, fitKeyboard } from './ui/shell.js'
@@ -47,7 +50,8 @@ import { wireScrollFoot } from './ui/scroll-foot.js'
 import { MARK, setFavicon, setFaviconUpdate } from './ui/favicon.js'
 import { RoutineList, draftWaiting } from './ui/routines.js'
 import { RoutinePage, RunPanel } from './ui/routine-page.js'
-import { STATUS_LABEL, archivedThreads, chatThreads, definesOf, restingStatus, runOf, savedFrom, statusFor, visibleThreads, wantsYou } from './state/threads.js'
+import { BuildList } from './ui/builds.js'
+import { STATUS_LABEL, archivedThreads, chatThreads, definesOf, foundEntries, restingStatus, runOf, savedFrom, statusFor, visibleThreads, wantsYou } from './state/threads.js'
 import { unsavedWork } from './state/handoff.js'
 
 /**
@@ -84,6 +88,11 @@ let threads = []
 const pendingArchive = new Map()
 /** Whether the list is showing the archived chats instead of the live ones. */
 let showArchived = false
+/** The index's last answer for the search box, `{ hits, query }`, or null: kept so each roster redraws it against the chats as they now are (`paintFound`). */
+let found = null
+/** Hits asked for, and entries drawn: a chat's messages fold into one entry (`foundEntries`), so the hits are more than the rows. */
+const FOUND_HITS = 60
+const FOUND_ROWS = 20
 /**
  * The bulk archive's picks while it is on, else null (chats.md). Here and not in the list's
  * markup, because the list is rebuilt on every roster.
@@ -105,6 +114,13 @@ let selectedRoutine = null
 let selectedWorkspaceOf = ''
 /** A workspace selected before its session exists — preparing, or failed. */
 let selectedWs = null
+/**
+ * A build run being read (the Builds tab): `{ runId, thread, live }` or null. Its chat is hidden
+ * and on no roster, so it is held here, read only, and is never `selectedId`.
+ */
+let watching = null
+/** Bumped by every selection, so a run's chat that answers late opens over nothing. */
+let watchSeq = 0
 /** The details column: open by choice on a wide screen, a sheet on a phone. */
 let rightOpen = window.innerWidth >= 1100
 let launcher = {}
@@ -199,7 +215,8 @@ function restore() {
   if (kind === 'workspace' && !workspaces.some((w) => w.id === id)) return
   if (kind === 'routine' && !routines.some((r) => r.id === id)) return
   restoring = null
-  if (kind === 'workspace') selectWorkspace(id)
+  if (kind === 'build') watchBuild(id)
+  else if (kind === 'workspace') selectWorkspace(id)
   else if (kind === 'routine') selectRoutine(id)
   else if (kind === 'settings') showSettings()
   else writeRoute()
@@ -231,11 +248,15 @@ const shell = new Shell(app, {
     paintList()
     searchIndex(text)
   },
+  // What the index found: a chat on the list opens, an archived one comes back and opens.
+  onOpen: (id) => select(id),
+  onRestore: (id) => actions.restoreThread(id),
   // The tabs share the search box; what the index found is the chats' alone.
   onTab: () => {
     picking = null
     paintList()
     searchIndex(shell.$('.search input').value)
+    followBuilds()
   },
   onRightToggle: () => paintRight(),
   // A heading in or out of Files mode: the one state is the panel's (ui-details.md).
@@ -286,6 +307,13 @@ const wsPanel = new WorkspacePanel(shell.wsEl, {
     }),
 })
 const routineList = new RoutineList(shell.routinesEl, { onPick: (id, runId) => selectRoutine(id, runId), onDraft: (ws) => openDefining(ws) })
+const buildList = new BuildList(shell.buildsEl, {
+  onRead: (runId) => watchBuild(runId),
+  onChat: (id) => openChat(id),
+  chatOf: (wsId) => threads.find((t) => t.workspace?.id === wsId && !t.archived) || threads.find((t) => t.workspace?.id === wsId) || null,
+  onView: (view) => followWatched(view),
+  onToast: (msg, kind) => shell.toast(msg, kind),
+})
 /** The chat a routine's run became, if it did: its thread carries the run, or runs in its workspace. */
 const chatOfRun = (run) =>
   threads.find((t) => !t.archived && (runOf(t)?.runId === run.runId || (run.workspaceId && t.workspace?.id === run.workspaceId))) || null
@@ -432,16 +460,29 @@ let searchSeq = 0
 function searchIndex(text) {
   clearTimeout(searchTimer)
   const q = text.trim()
-  if (q.length < 3 || shell.tab === 'routines') return shell.setFound(null, '')
+  if (q.length < 3 || shell.tab === 'routines') {
+    // A search still on its way is not drawn over the box it no longer matches.
+    searchSeq++
+    found = null
+    return paintFound()
+  }
   searchTimer = setTimeout(async () => {
     const seq = ++searchSeq
+    let hits = []
     try {
-      const res = await searchAll(q, ['memory', 'doc', 'chat'])
-      if (seq === searchSeq) shell.setFound(res.hits || [], q)
+      hits = (await searchAll(q, ['memory', 'doc', 'chat'], FOUND_HITS)).hits || []
     } catch {
-      if (seq === searchSeq) shell.setFound([], q)
+      /* drawn as nothing found */
     }
+    if (seq !== searchSeq) return
+    found = { hits, query: q }
+    paintFound()
   }, 350)
+}
+
+/** What the search found, each chat as it now stands on the roster: open, archived or gone. */
+function paintFound() {
+  shell.setFound(found && foundEntries(found.hits, threads).slice(0, FOUND_ROWS), found?.query || '')
 }
 
 let catalogue = []
@@ -457,6 +498,17 @@ function setCatalogue(repos) {
 
 /** A New routine or Change… on its way to the server (`actions.defineRoutine`). */
 let startingDefine = false
+
+/** What a push that went out has against it (workspaces-git.md, *The push gate*), after its toast's own words; '' for nothing. */
+const standardNote = ({ standard, configChanged, statusError }) =>
+  [
+    standard?.error ? 'the repo standard could not be checked' : standard ? `below level ${standard.claimed} of the repo standard: ${standard.findings.map((f) => f.rule).join(', ')}` : '',
+    configChanged ? 'it changes .outpost/standard.json' : '',
+    statusError ? `GitHub was not told: ${statusError}` : '',
+  ]
+    .filter(Boolean)
+    .map((s) => ` — ${s}`)
+    .join('')
 
 const actions = {
   /**
@@ -501,7 +553,8 @@ const actions = {
   pushBranch: async (id, repo) => {
     try {
       const res = await pushWorkspaceRepo(id, repo)
-      shell.toast(res.ok ? `Pushed ${res.branch}` : res.error || 'Could not push', res.ok ? '' : 'err')
+      const below = res.ok ? standardNote(res) : ''
+      shell.toast(res.ok ? `Pushed ${res.branch}${below}` : res.error || 'Could not push', res.ok && !below ? '' : 'err', { ms: below ? 8000 : 0 })
       poll()
     } catch (err) {
       shell.toast(err.message || 'Could not push', 'err')
@@ -513,7 +566,8 @@ const actions = {
     try {
       const res = await finishWorkspaceRepo(id, repo, mode)
       if (!res.ok) return shell.toast(res.error || 'Could not finish', 'err')
-      shell.toast(res.pr ? `${res.pr.existing ? 'Pull request already open' : 'Opened pull request'} #${res.pr.number}` : `${res.branch} landed on ${res.base}`)
+      const below = standardNote(res)
+      shell.toast((res.pr ? `${res.pr.existing ? 'Pull request already open' : 'Opened pull request'} #${res.pr.number}` : `${res.branch} landed on ${res.base}`) + below, below ? 'err' : '', { ms: below ? 8000 : 0 })
       poll()
     } catch (err) {
       shell.toast(err.message || 'Could not finish', 'err')
@@ -779,6 +833,7 @@ function select(id) {
   disarm()
   leaveTerminal()
   leaveRoutine()
+  unwatch()
   // Leaving a finished chat is how you say you have read it.
   if (selectedId && selectedId !== id) markRead(selectedId)
   const thread = id ? threads.find((t) => t.id === id) : null
@@ -814,6 +869,7 @@ function selectWorkspace(id) {
   disarm()
   leaveTerminal()
   leaveRoutine()
+  unwatch()
   if (selectedId) markRead(selectedId)
   selectedId = null
   selectedWs = id
@@ -834,6 +890,7 @@ function selectWorkspace(id) {
 function selectRoutine(id, runId = '') {
   disarm()
   leaveTerminal()
+  unwatch()
   if (selectedId) markRead(selectedId)
   selectedId = null
   selectedWs = null
@@ -859,6 +916,93 @@ function openDefining(workspaceId) {
   if (mine.length) return actions.restoreThread(mine[0].id)
   shell.setTab('routines')
   selectWorkspace(workspaceId)
+}
+
+/** A chat the list has, from the Builds tab: opened, or an archived one restored, which opens it. */
+function openChat(id) {
+  const thread = threads.find((t) => t.id === id)
+  if (!thread) return
+  if (thread.archived) return actions.restoreThread(id)
+  select(id)
+}
+
+/** A run's chat with nothing on it that types into it, answers it or ends it. */
+const readOnly = (thread) => ({ ...thread, readOnly: true, canSend: false, ask: null, handoff: null, container: false, backgroundTasks: [] })
+
+/**
+ * A build run's conversation, read only, in the conversation view. One that has become a chat on
+ * the list is opened as that chat.
+ */
+async function watchBuild(runId) {
+  const seq = ++watchSeq
+  let thread
+  try {
+    thread = (await fetchBuildThread(runId)).thread
+  } catch (err) {
+    if (seq !== watchSeq) return
+    if (location.hash.startsWith('#/build/')) writeRoute()
+    return shell.toast(err.message || 'Could not open that run', 'err')
+  }
+  if (seq !== watchSeq || !thread) return
+  if (threads.some((t) => t.id === thread.id)) return openChat(thread.id)
+  disarm()
+  leaveTerminal()
+  leaveRoutine()
+  if (selectedId) markRead(selectedId)
+  selectedId = null
+  selectedWs = null
+  showArchived = false
+  watching = { runId, thread: readOnly(thread), live: Boolean(buildList.view?.running.some((r) => r.runId === runId)) }
+  writeRoute('build', runId)
+  convo.show(watching.thread, lookFor(watching.thread))
+  shell.setView('chat')
+  buildList.setWatching(runId)
+  followBuilds()
+  paintRight()
+  paintList()
+}
+
+function unwatch() {
+  watchSeq++
+  if (!watching) return
+  watching = null
+  buildList.setWatching('')
+  followBuilds()
+}
+
+/** The Builds tab's data is read while anybody looks at it: the tab, or a run being watched. */
+function followBuilds() {
+  buildList.follow(shell.tab === 'builds' || Boolean(watching))
+}
+
+/** The watched run's chat as this read of the lane has it: no roster carries a hidden one. */
+function followWatched(view) {
+  if (!watching) return
+  const paint = (thread) => {
+    const was = watching.thread
+    watching.thread = readOnly(thread)
+    convo.update(watching.thread, lookFor(watching.thread), { moved: was.lastActivityAt !== watching.thread.lastActivityAt })
+  }
+  const run = view.running.find((r) => r.runId === watching.runId)
+  if (run) {
+    watching.live = true
+    if (run.thread) paint(run.thread)
+    return
+  }
+  if (!watching.live) return
+  // It has just ended: read once more, so the header does not stay at Working.
+  watching.live = false
+  const { runId } = watching
+  fetchBuildThread(runId)
+    .then((res) => watching?.runId === runId && res.thread && paint(res.thread))
+    .catch(() => {})
+}
+
+/** The roster's `builds`: the tab, its mark, and that there is something new to read. */
+function applyLane(builds) {
+  if (!builds) return
+  shell.setBuilds(builds)
+  buildList.setSig(builds.sig)
 }
 
 function leaveRoutine() {
@@ -906,6 +1050,18 @@ function paintRight() {
     return
   }
   runPanel.shown(false)
+  if (watching) {
+    // A run read only has its steps beside it and nothing of a chat's workspace to act on.
+    files.set(null, false)
+    const showing = shell.setRight({ sections: { activity: true }, open: rightOpen })
+    shell.el.classList.remove('ws-only')
+    shell.setReading(false)
+    activity.shown(Boolean(showing.activity))
+    convo.setRight({ open: rightOpen, files: false })
+    convo.setSetup(null)
+    convo.setHeldNote(null)
+    return
+  }
   const thread = selectedId ? threads.find((t) => t.id === selectedId) : null
   const id = thread?.workspace?.id || selectedWs
   const ws = id ? workspaces.find((w) => w.id === id) : null
@@ -930,6 +1086,7 @@ function paintRight() {
 function showSettings() {
   leaveTerminal()
   leaveRoutine()
+  unwatch()
   if (selectedId) markRead(selectedId)
   selectedId = null
   // The details column is a chat's — its activity, its workspace — and Settings has neither.
@@ -974,6 +1131,8 @@ function paintList() {
   const archived = archivedThreads(threads)
   if (!archived.length) showArchived = false
   shell.setArchived(archived.length, showArchived)
+  // A chat restored, archived or gone since the search: its entry says so now.
+  paintFound()
   const now = Date.now()
   const waiting = shown.filter((t) => wantsYou(t, statusFor(t, now))).length
   shell.setNeedsYou(waiting)
@@ -1002,6 +1161,8 @@ function paintList() {
     draftRows
   )
   list.setRoutines(routines)
+  // A row's "Open chat" comes and goes with the list's chats.
+  buildList.paint()
   setFavicon({ needsYou: waiting + draftsWaiting > 0, working: shown.some((t) => statusFor(t, now) === 'working') })
   // Every chat, not only those the filter shows: a reload interrupts the live view of any of them.
   shell.setWorking(threads.filter((t) => statusFor(t, now) === 'working').length)
@@ -1058,6 +1219,12 @@ function applyThreads(next, nextWorkspaces = workspaces, nextRoutines = routines
   // A roster after a load is the first thing that can find what the address named.
   if (restoring) restore()
 
+  // A watched run that ended needing you is a chat on the list now: open it, so it can be answered.
+  if (watching) {
+    const landed = threads.find((t) => t.workspace?.id === watching.thread.workspace?.id && !t.archived)
+    if (landed) select(landed.id)
+  }
+
   // A workspace that was selected before its session existed: move onto the session.
   if (selectedWs) {
     const landed = threads.find((t) => t.workspace?.id === selectedWs && !t.archived)
@@ -1111,6 +1278,7 @@ function poll() {
       convo.setContextLimits(res.contextLimits)
       if (applyRosterAppearance(res.appearance)) settings.paintTheme()
       applyThreads(res.threads || [], res.workspaces || [], res.routines || [], res.drafts || [])
+      applyLane(res.builds)
       shell.setPartial(res.scanFailed || [])
       applyBuild(res)
       shell.removeBoot()
@@ -1132,6 +1300,7 @@ function subscribe() {
       convo.setContextLimits(data.contextLimits)
       if (applyRosterAppearance(data.appearance)) settings.paintTheme()
       applyThreads(data.threads || [], data.workspaces || [], data.routines || [], data.drafts || [])
+      applyLane(data.builds)
       shell.setPartial(data.scanFailed || [])
       applyBuild(data)
       shell.removeBoot()
@@ -1183,6 +1352,21 @@ async function pollSystem() {
   }
 }
 
+/**
+ * Back from GitHub with a new app's code (`appReturn`, api.js): open Settings where it was
+ * asked for and post it. A lapsed session is found out first, so the code is not spent on a 401.
+ */
+async function finishAppReturn(auth) {
+  try {
+    await fetchIntegrations()
+  } catch (err) {
+    if (err.status === 401 && auth.passwordAuth) await showLogin(auth.user)
+  }
+  showSettings()
+  settings.openIntegration('github')
+  settings.finishGithubApp(appReturn)
+}
+
 async function boot() {
   const auth = await fetchAuth().catch(() => ({ passwordAuth: false }))
   settings.setAccount(auth)
@@ -1213,7 +1397,9 @@ async function boot() {
       /* no catalogue readable — New chat offers plain chats only */
     })
 
+  if (appReturn) finishAppReturn(auth)
   await poll()
+  followBuilds()
   subscribe()
   setInterval(() => {
     if (!streamUp || document.hidden === false) poll()
@@ -1224,6 +1410,7 @@ async function boot() {
   const back = () => {
     poll()
     convo.poll()
+    if (buildList.following) buildList.load()
   }
   window.addEventListener('focus', back)
   document.addEventListener('visibilitychange', () => {

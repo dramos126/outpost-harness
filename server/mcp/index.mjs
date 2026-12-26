@@ -20,16 +20,26 @@ import path from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { readJsonFile } from '../lib/fsutil.mjs'
-import { search } from '../search/index.mjs'
-import { DEFAULT_MODEL, listRepos, repoById, saveRepo } from '../workspaces/catalogue.mjs'
+import { TOPIC_PROJECT, scrub, search } from '../search/index.mjs'
+import { PROFILE_MAX, PROFILE_TOPIC, applyEdits, currentMemoryRule, listTopics, readProfile, readTopic, saveProfile, saveTopic } from '../memory/index.mjs'
+import { DEFAULT_MODEL, listRepos, repoById } from '../workspaces/catalogue.mjs'
 import { defaultBranch, git, mirrorPath } from '../workspaces/git.mjs'
-import { githubIssue, githubPull, githubPullComments, githubPullStatus, githubRun, githubRuns, integrationsView, jobAllowed, jobBuildsRepo, jenkinsAbort, jenkinsBuild, jenkinsBuildLog, jenkinsJobInfo, jenkinsJobStatus, jenkinsTestReport, usableTools } from '../integrations.mjs'
-import { describeResult, waitFor, watchBuild } from '../jenkins-results.mjs'
-import { OUTPOST_ASK, awaitApproval } from '../launchers/structured.mjs'
+import { standardNotes } from '../workspaces/standard.mjs'
+import { checksSummary, githubIssue, githubCloseOnYes, githubIssueComment, githubIssueCreate, githubIssueEdit, githubIssueLabel, githubLabelOnYes, githubIssues, githubPull, githubPullComments, githubPullDetail, githubPullDiff, githubPullReview, githubPulls, githubRepoOf, githubRun, githubRuns, integrationsView, issueQueue, jenkinsAbort, jenkinsBuild, jenkinsBuildLog, jenkinsJobInfo, jenkinsJobStatus, jenkinsTestReport, usableTools } from '../integrations.mjs'
+import { NOT_BUILT, NOT_BUILT_SAYS, postedFailed, waitAnswer, waitFor, watchBuild } from '../jenkins-results.mjs'
+import { OUTPOST_ASK, awaitApproval, personSaid } from '../launchers/structured.mjs'
+import { HA_READ, HA_TOOLS, HA_WRITE } from '../homeassistant/tools.mjs'
+import { askedIn } from '../homeassistant/asked.mjs'
+import { MONARCH_READ, MONARCH_TOOLS, MONARCH_WRITE } from '../monarch/tools.mjs'
+import { GOOGLE_READ, GOOGLE_TOOLS, GOOGLE_WRITE } from '../google/tools.mjs'
+import { CLOUDFLARE_READ, CLOUDFLARE_TOOLS, CLOUDFLARE_WRITE } from '../cloudflare/tools.mjs'
+import { JENKINS_JOBS, JENKINS_JOB_TOOLS } from '../jenkins-jobs.mjs'
+import { LANE, REVIEW, laneTools } from './lane.mjs'
+import { savedLevel, startLevel } from '../jenkins-levels.ts'
 import { hostRead, hostRun } from '../hosts.mjs'
-import { notify, notifySettings } from '../notify/index.mjs'
+import { notify, notifyConfigured, notifySettings } from '../notify/index.mjs'
 import { describeCron, isoIn, nextMatches, parseCron, validTimezone } from '../state/cron.mjs'
-import { BRANCH_CAP, DIGEST_CAP, DIGEST_MAX, COMMENTS, COMMENTS_MAX, COMMENT_CHARS, ISSUE_CHARS, ISSUE_COMMENTS, LIST_CAP, LOG_LINE_BYTES, PUBLISH_LINES, RUNS, RUN_CAP, ROUTINE_CAP, TEST_CASES, TEST_CASES_MAX, lineWindow, windowNote } from './caps.mjs'
+import { BRANCH_CAP, DIGEST_CAP, DIGEST_MAX, COMMENTS, COMMENTS_MAX, COMMENT_CHARS, ISSUE_CHARS, ISSUE_COMMENTS, ISSUES, LABELS_SHOWN, LIST_CAP, LOG_LINE_BYTES, PUBLISH_LINES, PULLS, PULLS_MAX, PULL_BODY_CHARS, QUEUE, QUEUE_OTHERS, RUNS, RUN_CAP, ROUTINE_CAP, TEST_CASES, TEST_CASES_MAX, lineWindow, windowNote } from './caps.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DATA_DIR = process.env.OUTPOST_DATA || path.join(here, '..', '..', 'data')
@@ -50,11 +60,17 @@ const clashHead = (r) =>
 
 /** Every tool, by the policy name that grants it. A workspace's `tools` is a list of these names. */
 export const TOOL_GROUPS = Object.freeze({
-  memory: ['memory_search', 'chats_list'],
+  // The person's own memory (memory/index.mjs): loading reads, and a save is checked in the tool —
+  // the profile asked of the person, nothing saved by a run nobody watches.
+  memory: ['memory_search', 'chats_list', 'memory_load', 'memory_save'],
   catalogue: ['catalogue_list', 'catalogue_read'],
-  github: ['github_pull_status', 'github_pull_comments', 'github_actions', 'github_issue'],
+  github: ['github_pull_status', 'github_pull', 'github_pull_comments', 'github_actions', 'github_issue', 'github_queue'],
   'jenkins:read': ['jenkins_job_status', 'jenkins_wait', 'jenkins_build_log', 'jenkins_test_report', 'jenkins_job_info'],
   'jenkins:build': ['jenkins_build', 'jenkins_abort'],
+  // Making Jenkins jobs (jenkins-jobs.mjs): chosen — every New chat, a repo's tools — never
+  // `ownGroups` and never a run: every change is asked, and a run has nobody to ask. Not offered
+  // until Jenkins has a checkout credential (`usableTools`).
+  'jenkins:jobs': JENKINS_JOBS,
   // Not a choice in any dialog: granted by the structured launcher to its own sessions.
   approval: ['approve'],
   // Not a choice either: every workspace chat gets it, since it is how a checkout gets a
@@ -64,59 +80,113 @@ export const TOOL_GROUPS = Object.freeze({
   // the routine tools: what guards them is the person's yes to each change, not a grant — and
   // `push_tag` and `github_merge_pull_request`, which ask the same way. `discord_send` too: it
   // reaches only the owner's own channel, and is held to `SENDS_PER_HOUR`.
-  work: ['start_work', 'pull', 'push', 'push_tag', 'github_open_pull_request', 'github_merge_pull_request', 'add_repo', 'host_list', 'host_read', 'host_run', 'data_list', 'data_snapshot', 'data_publish', 'data_sync', 'setup_status', 'routine_list', 'routine_create', 'routine_update', 'routine_delete', 'discord_send'],
+  work: ['start_work', 'pull', 'push', 'push_tag', 'github_open_pull_request', 'github_merge_pull_request', 'github_issue_create', 'github_issue_comment', 'github_issue_label', 'github_pull_review', 'add_repo', 'host_list', 'host_read', 'host_run', 'data_list', 'data_snapshot', 'data_publish', 'data_sync', 'setup_status', 'standard_check', 'repo_settings', 'routine_list', 'routine_create', 'routine_update', 'routine_delete', 'discord_send'],
   // Not a choice: granted to a routine's run and nothing else (workspaces.md `ownGroups`).
   routine: ['routine_step', 'routine_end', 'chats_digest'],
+  // Not a choice: a build run's, in place of `work` and `routine` (workspaces.md `ownGroups`,
+  // lane.md). Some names are `work`'s, and what answers them is not (`toolOf`).
+  lane: LANE,
+  // Not a choice either: a review run's, and all it has (lane-review.md).
+  review: REVIEW,
+  // Every chat reads the house (`ownGroups`); a chat started by hand changes it, and a run only
+  // when its routine was made to (integrations-homeassistant.md). Not offered until Home
+  // Assistant has an address and a token (`usableTools`).
+  'homeassistant:read': HA_READ,
+  'homeassistant:write': HA_WRITE,
+  // The owner's money: a chat started by hand (New chat's list), one whose repo's Tools name it,
+  // or — reading only — a run whose routine says `readsMonarch` (`ownGroups`); both once a run
+  // whose routine says `changesMonarchInChat` is promoted to a chat (`promoteMcpToken`), never
+  // before; never every chat, as the house is (integrations-monarch.md). Not offered until Monarch
+  // is connected, and the change tool not until the sign-in may write (`usableTools`).
+  'monarch:read': MONARCH_READ,
+  'monarch:write': MONARCH_WRITE,
+  // The owner's Drive, Docs, Sheets and Calendar: chosen as Monarch is, never every chat
+  // (integrations-google.md). Not offered until Google is connected (`usableTools`).
+  'google:read': GOOGLE_READ,
+  'google:write': GOOGLE_WRITE,
+  // The owner's DNS, tunnels and firewall rules: chosen as Monarch is, never every chat and never
+  // a run (integrations-cloudflare.md). Not offered until a token is saved (`usableTools`).
+  'cloudflare:read': CLOUDFLARE_READ,
+  'cloudflare:write': CLOUDFLARE_WRITE,
 })
+/** The tools that change Home Assistant, each passed through `mayChangeHome` before it runs. */
+const HOME_WRITES = new Set(HA_WRITE)
+/** The tools that change Monarch, each asked of the person before it runs (`mayChangeMoney`). */
+const MONEY_WRITES = new Set(MONARCH_WRITE)
+/** The tools that change Google, each passed through `mayChangeGoogle` before it runs. */
+const GOOGLE_WRITES = new Set(GOOGLE_WRITE)
+/** The tools that change Cloudflare, each passed through `mayChangeCloudflare` before it runs. */
+const CLOUDFLARE_WRITES = new Set(CLOUDFLARE_WRITE)
+/** The tools that change Jenkins jobs, each passed through `mayChangeJobs` — never `mayStartJob`. */
+const JOB_CHANGES = new Set(JENKINS_JOBS)
 /**
- * The tools that act on a named Jenkins job, each checked before it runs (`dispatch`,
- * `mayUseJob`). `jenkins_wait` is not one: it reads Outpost's own record of the chat's builds
- * and touches no job. The first four only read.
+ * The tools that start or stop a Jenkins job, each checked before it runs (`dispatch`,
+ * `mayStartJob`). Reading one is any chat's: it changes nothing.
  */
-const READ_JOB_TOOLS = new Set(['jenkins_job_status', 'jenkins_build_log', 'jenkins_test_report', 'jenkins_job_info'])
-const JOB_TOOLS = new Set([...READ_JOB_TOOLS, 'jenkins_build', 'jenkins_abort'])
+const START_JOB_TOOLS = new Set(['jenkins_build', 'jenkins_abort'])
+
+/** `jenkins_job_info`'s *Runs* line for a job that is not Pipeline from SCM (integrations.mjs `readJobConfig`). */
+const KIND_SAYS = Object.freeze({
+  'pipeline-script': 'an inline pipeline script',
+  branch: 'a branch of a multibranch job',
+  freestyle: 'a freestyle job',
+  multibranch: 'a multibranch job',
+  folder: 'a folder of jobs',
+  other: 'a job of another kind',
+})
+
+/** On the bar, a parameter's value and the whole list are cut to these, saying how much went. */
+const PARAM_CHARS = 80
+const PARAMS_CHARS = 400
+const quoted = (v) => `“${scrub(String(v)).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').replace(/[“”]/g, "'")}”`
+const cut = (text, most) => (text.length > most ? `${text.slice(0, most)}… (${text.length - most} more characters)` : text)
+
+/** A build's parameters for the question: each as it is sent, and how many are not shown. */
+function paramsSaid(params) {
+  const all = Object.entries(params)
+  const shown = []
+  for (const [k, v] of all) {
+    const one = `${cut(quoted(k), PARAM_CHARS)} = ${cut(quoted(v), PARAM_CHARS)}`
+    if (shown.join(', ').length + one.length > PARAMS_CHARS) break
+    shown.push(one)
+  }
+  const left = all.length - shown.length
+  return all.length ? ` with ${shown.join(', ')}${left ? `${shown.length ? ' and ' : ''}${left} more parameter${left === 1 ? '' : 's'} not shown` : ''}` : ''
+}
 
 /**
- * Whether this chat may use `job` with `tool`; throws the refusal when not.
+ * Whether this chat may start or stop a Jenkins job (integrations-ci-levels.md): the call's
+ * arguments with the job named as it was judged, or a throw with the refusal.
  *
- * - A job one of the chat's repos names (`jenkinsJobs`) — anything.
- * - Reading a job whose builds check out one of the chat's repos, or whose failures a repo
- *   of it watches — allowed without being named: seeing a build, its log or its tests changes
- *   nothing, and a new pipeline is readable the moment Jenkins has built it once (the
- *   owner's, 2026-10-03).
- * - Starting or stopping such a job — asked, on the chat's approval bar, at the moment it is
- *   wanted: Yes adds the job to that repo's list and the call goes on; No refuses it. A run
- *   nobody is watching — a routine's, or a chat that never asks — is refused instead.
- * - A job that builds none of the chat's repos — refused, read or write: another repo's deploy is
- *   not this chat's to start, nor to be asked about.
+ * - `free` goes ahead, watched or not.
+ * - `ask` is put to the person every time, and refused at once where nobody watches.
+ * - `off` is refused: Jenkins's own page only.
  */
-async function mayUseJob(tool, job, grant) {
-  const access = work.jenkinsAccessFor ? await work.jenkinsAccessFor(grant.workspaceId) : { jobs: [], readable: [], repos: [] }
-  if (jobAllowed(job, access.jobs)) return
-  if (READ_JOB_TOOLS.has(tool) && jobAllowed(job, access.readable)) return
-  let builds = null
-  for (const repo of access.repos) {
-    if (await jobBuildsRepo(job, repo.url).catch(() => false)) {
-      builds = repo
-      break
-    }
-  }
-  const refuse = (why) => {
-    throw new Error(`${job || 'That job'} is not one of this chat's Jenkins jobs${why} — ${access.jobs.length ? `it may use ${access.jobs.join(', ')}` : 'its repos name none'}. The owner adds one on the repo's page in Settings › Repos.`)
-  }
-  if (!builds) refuse('')
-  if (READ_JOB_TOOLS.has(tool)) return
-  if (access.unattended) refuse(', and a run with nobody watching cannot ask the owner to add it')
-  const decision = await awaitApproval(grant.workspaceId, {
-    toolName: OUTPOST_ASK,
-    input: {
-      question: `This chat wants to ${tool === 'jenkins_abort' ? 'stop a build of' : 'start'} the Jenkins job ${job}, which builds ${builds.name} but is not one of ${builds.name}'s Jenkins jobs yet. Let ${builds.name}'s chats start and stop it?`,
-      yes: `add ${job} to ${builds.name}'s jobs`,
-    },
-  })
-  if (decision?.behavior !== 'allow') refuse(` and the owner said no to adding it`)
-  const recipe = await repoById(builds.id)
-  if (recipe && !jobAllowed(job, recipe.jenkinsJobs)) await saveRepo({ ...recipe, jenkinsJobs: [...(recipe.jenkinsJobs || []), job] })
+async function mayStartJob(tool, args, grant) {
+  const stop = tool === 'jenkins_abort'
+  // Shown to the person as it is sent: a string or a list of pairs would read as one thing on
+  // the bar and go to Jenkins as another.
+  const params = args.params ?? {}
+  if (Object.prototype.toString.call(params) !== '[object Object]') throw new Error('params is an object of names and values')
+  if (stop && !/^\d+$/.test(String(args.number || ''))) throw new Error('Name the build to stop by its number')
+  const { job, level, what, note } = await startLevel(args.job)
+  const call = { ...args, job, ...(stop ? {} : { params }) }
+  const off = () => new Error(`${job} is off: it is ${stop ? 'stopped' : 'started'} only from Jenkins's own page, never from a chat.`)
+  if (level === 'off') throw off()
+  if (level === 'free') return call
+  const ctx = work.routineContextFor ? await work.routineContextFor(grant.workspaceId) : { unattended: true }
+  if (ctx.unattended) throw new Error(`Nobody is watching this chat to ask, and ${job} asks every time, so nothing was ${stop ? 'stopped' : 'started'}.${note ? ` ${note}` : ''}`)
+  const question = [
+    `This chat wants to ${stop ? `stop build #${args.number} of` : 'start'} the Jenkins job ${job}${stop ? '' : paramsSaid(params)}.`,
+    what ? `Its Jenkinsfile, which a chat can edit, says it changes: ${quoted(what)}.` : 'Nothing says what it changes.',
+    ...(note ? [note] : []),
+    'Go ahead?',
+  ].join(' ')
+  const answer = await askPerson(grant, question, `${stop ? 'stop' : 'start'} ${job}`)
+  if (answer !== true) throw new Error(answer)
+  // Turned off while the question stood.
+  if ((await savedLevel(job)) === 'off') throw off()
+  return call
 }
 
 /** The name the CLI is given for `--permission-prompt-tool`. */
@@ -133,22 +203,134 @@ let roster = null
  */
 let work = {}
 
-export function configureMcp({ roster: fn, startWork, pullWork, pushWork, tagWork, openPullRequest, mergePullRequest, githubRepoFor, addRepo, jenkinsAccessFor, hostsFor, listChatData, snapshotForChat, publishForChat, syncForChat, setupStatus, routineContextFor, routines, chatsDigest }) {
+export function configureMcp({ roster: fn, startWork, pullWork, pushWork, tagWork, openPullRequest, mergePullRequest, githubRepoFor, addRepo, jenkinsAccessFor, hostsFor, listChatData, snapshotForChat, publishForChat, syncForChat, setupStatus, checkStandard, repoSettings, routineContextFor, routines, chatsDigest, lane, reviewStart }) {
   roster = fn
-  work = { startWork, pullWork, pushWork, tagWork, openPullRequest, mergePullRequest, githubRepoFor, addRepo, jenkinsAccessFor, hostsFor, listChatData, snapshotForChat, publishForChat, syncForChat, setupStatus, routineContextFor, routines, chatsDigest }
+  work = { startWork, pullWork, pushWork, tagWork, openPullRequest, mergePullRequest, githubRepoFor, addRepo, jenkinsAccessFor, hostsFor, listChatData, snapshotForChat, publishForChat, syncForChat, setupStatus, checkStandard, repoSettings, routineContextFor, routines, chatsDigest, lane, reviewStart }
 }
+
+/** The chat a call came from, by its title, for who saved a topic (memory/index.mjs). */
+async function chatTitle(grant) {
+  const thread = roster ? (await roster()).threads.find((t) => t.workspace?.id === grant.workspaceId) : null
+  return thread?.title ? `chat "${thread.title.slice(0, 60)}"` : `chat ${String(grant.workspaceId || '').slice(0, 8)}`
+}
+
+/** What a question taken back with its call answers: not a No, which the person never said. */
+const HUNG_UP = 'The call ended before the owner answered, so nothing was done.'
 
 /**
  * Put a yes-or-no to the person on this chat's approval bar: true on a yes, else the sentence
  * to answer with. A chat nobody watches is refused before anything is asked, as a routine
- * tool is (`routineContext`): a routine's run never waits on a prompt.
+ * tool is (`routineContext`): a routine's run never waits on a prompt. A call that hung up
+ * takes its card with it (`awaitApproval`'s `signal`), and is never answered true.
  */
-async function askPerson(grant, question, yes) {
+async function askPerson(grant, question, yes, card = null) {
   const ctx = work.routineContextFor ? await work.routineContextFor(grant.workspaceId) : { unattended: true }
   if (ctx.unattended) return 'A run with nobody watching cannot ask the owner, so nothing was done.'
-  const decision = await awaitApproval(grant.workspaceId, { toolName: OUTPOST_ASK, input: { question, yes } })
+  const decision = await awaitApproval(grant.workspaceId, { toolName: OUTPOST_ASK, input: { question, yes, ...(card ? { card } : {}) }, signal: grant.signal })
   if (decision?.behavior === 'allow') return true
+  if (decision?.message === 'withdrawn') return HUNG_UP
   return decision?.message === 'Nobody answered in time' ? 'Nobody answered within ten minutes; nothing was done.' : 'The owner said no; nothing was done.'
+}
+
+/**
+ * Whether a Home Assistant change goes ahead: '' when it does, else the sentence to answer with
+ * (integrations-homeassistant.md, *A change the person asked for runs*).
+ *
+ * - The chat's `asked` words in the person's latest message — the last thing sent into this
+ *   chat, sent by the person, its turn still running (`personSaid`) — naming what changes and
+ *   saying the change (`need`, `askedIn`): it goes ahead.
+ * - A routine's run made to change the house (`unaskedHome`, on the token) with nobody watching:
+ *   it goes ahead, since it cannot ask.
+ * - Anyone else nobody watches — a `dontAsk` chat, a failure's chat, a chat whose manifest is
+ *   missing — is refused: it cannot ask, and nothing said it may act unasked.
+ * - Anything else is put to the person on the bar, worded by the tool (`change`).
+ *
+ * A call the tool says is always asked (`asksAlways`, a delete nothing can put back) skips the
+ * first two: the person's own words ask once more, and a run nobody watches is refused.
+ */
+async function mayChangeHome(tool, args, grant) {
+  const always = Boolean(tool.asksAlways?.(args))
+  if (args.asked && !always) {
+    const need = tool.need ? await tool.need(args, grant) : null
+    if (need && askedIn(await personSaid(grant.workspaceId), args.asked, need)) return ''
+  }
+  const ctx = work.routineContextFor ? await work.routineContextFor(grant.workspaceId) : { unattended: true }
+  if (ctx.unattended && always) return 'Nobody is watching this chat to ask, and this change is always asked, so nothing was changed.'
+  if (ctx.unattended) return grant.unaskedHome ? '' : "Nobody is watching this chat to ask, and the person's latest message did not ask for this change, so nothing was changed."
+  const { question, yes } = await tool.change(args, grant)
+  const answer = await askPerson(grant, question, yes)
+  return answer === true ? '' : answer
+}
+
+/**
+ * Whether a Monarch change goes ahead: '' on the person's yes, else the sentence to answer with
+ * (integrations-monarch.md). Always asked, never the person's own words standing in for a yes as
+ * the house's are: Monarch's arguments are ids, which no message names, so nothing could check
+ * that the words cover the change. A chat nobody watches is refused (`askPerson`). The tool
+ * words the question (`change`), throwing first whatever would stop it.
+ */
+async function mayChangeMoney(tool, args, grant) {
+  const { question, yes } = await tool.change(args, grant)
+  const answer = await askPerson(grant, question, yes)
+  return answer === true ? '' : answer
+}
+
+/**
+ * Whether a Google change goes ahead (integrations-google.md): `{ refused }`, the sentence to
+ * answer with, or `{ approved }`, whether the person said yes to it here — so a confirmation
+ * Google asks for mid-call is not asked again. The tool judges the call (`plan`), throwing first
+ * whatever would stop it.
+ *
+ * - Making something new: goes ahead, watched or not — it harms nothing that was there.
+ * - An edit of things this chat made or was let edit (`known`), or one the person's latest
+ *   message asked for in the quoted `asked` words (`askedFor`): goes ahead.
+ * - Any other edit: asked; refused with nobody watching.
+ * - Deleting, sharing, inviting people: asked every time, the person's own words never standing
+ *   in for the yes; refused with nobody watching. A batch is one question.
+ */
+async function mayChangeGoogle(tool, args, grant) {
+  const plan = await tool.plan(args, grant)
+  if (plan.kind === 'create') return { approved: false }
+  if (plan.kind === 'edit') {
+    if (plan.known) return { approved: false }
+    if (args.asked && tool.askedFor(await personSaid(grant.workspaceId), args.asked)) return { approved: false }
+  }
+  const ctx = work.routineContextFor ? await work.routineContextFor(grant.workspaceId) : { unattended: true }
+  if (ctx.unattended) return { refused: plan.kind === 'always' ? 'Nobody is watching this chat to ask, and deleting, sharing or inviting people is always asked, so nothing was changed.' : "Nobody is watching this chat to ask, and the person's latest message did not ask for this edit, so nothing was changed." }
+  const answer = await askPerson(grant, plan.question, plan.yes)
+  return answer === true ? { approved: true } : { refused: answer }
+}
+
+/**
+ * Whether a Cloudflare plan goes ahead (integrations-cloudflare.md): `{ plan }` to run, or
+ * `{ refused }`, the sentence to answer with. The tool reads what each change replaces and judges
+ * the plan (`plan`), throwing first whatever would stop it.
+ *
+ * - The chat's `asked` words in the person's latest message, naming every change and saying one
+ *   (`need`, `askedIn`): it goes ahead, as a Home Assistant change does.
+ * - Anything else, and anything that spends money (`always`): put to the person once for the
+ *   whole plan, every change on the card with what it replaces. Refused with nobody watching.
+ */
+async function mayChangeCloudflare(tool, args, grant) {
+  const plan = await tool.plan(args, grant)
+  if (args.asked && !plan.always && askedIn(await personSaid(grant.workspaceId), args.asked, plan.need)) return { plan }
+  const answer = await askPerson(grant, plan.question, plan.yes, plan.card)
+  return answer === true ? { plan } : { refused: answer }
+}
+
+/**
+ * Whether a plan of Jenkins job changes goes ahead (integrations-ci-jobs.md): `{ plan }`
+ * to run, or `{ refused }`. Asked every time — no message of the person's stands in for the yes,
+ * since a job reaches every credential its folder may use — and a run nobody watches is refused
+ * before Jenkins or a mirror is called. The tool checks the plan (`plan`), throwing first whatever would stop it.
+ */
+async function mayChangeJobs(tool, args, grant) {
+  const ctx = work.routineContextFor ? await work.routineContextFor(grant.workspaceId) : { unattended: true }
+  if (ctx.unattended) return { refused: 'Nobody is watching this chat to ask, and every Jenkins job change is asked, so nothing was changed.' }
+  const access = work.jenkinsAccessFor ? await work.jenkinsAccessFor(grant.workspaceId) : { repos: [] }
+  const plan = await tool.plan(args, grant, { repos: access.repos || [] })
+  const answer = await askPerson(grant, plan.question, plan.yes, plan.card)
+  return answer === true ? { plan } : { refused: answer }
 }
 
 /**
@@ -266,6 +448,21 @@ async function draftRoutine(args, existing, ctx) {
   if (has('repos')) r.repos = (await routineRepos(args.repos, ctx)).map(({ id, base }) => ({ id, base }))
   if (has('model')) r.model = trim(args.model)
   if (has('enabled')) r.enabled = args.enabled !== false
+  // A run may change Home Assistant only when its routine says so, and the card says it too.
+  if (has('changes_home')) {
+    if (args.changes_home === true) r.changesHome = true
+    else delete r.changesHome
+  }
+  // A run reads Monarch only when its routine says so, and the card says it too.
+  if (has('reads_monarch')) {
+    if (args.reads_monarch === true) r.readsMonarch = true
+    else delete r.readsMonarch
+  }
+  // A run promoted to a chat may change Monarch only when its routine says so, and the card says it too.
+  if (has('changes_monarch_in_chat')) {
+    if (args.changes_monarch_in_chat === true) r.changesMonarchInChat = true
+    else delete r.changesMonarchInChat
+  }
   if (has('steps')) {
     if (!Array.isArray(args.steps)) throw new Error('steps is a list of { title, detail }')
     r.steps = args.steps.length ? args.steps.map((s, i) => ({ id: `s${i + 1}`, title: trim(s?.title), detail: trim(s?.detail) })) : null
@@ -274,6 +471,12 @@ async function draftRoutine(args, existing, ctx) {
   if (args.gate !== undefined) r.gate = args.gate === null ? null : { kind: 'activity', repos: (await routineRepos(args.gate, ctx)).map((x) => x.id) }
   return work.routines.check(r)
 }
+
+/** What a routine's runs may do to Home Assistant, in the card's words. */
+const homeLine = (r) => (r.changesHome ? 'changes it without asking' : 'reads only')
+
+/** What a routine's runs, and the chat a run becomes, may do to Monarch, in the card's words. */
+const moneyLine = (r) => `${r.readsMonarch ? 'reads it' : 'no access'}${r.changesMonarchInChat ? '; its chat changes it, each change asked' : ''}`
 
 /** Each field an update changes, in words, for the card. */
 async function changesBetween(a, b) {
@@ -289,8 +492,13 @@ async function changesBetween(a, b) {
   add('steps', stepsIn(a), stepsIn(b))
   add('gate', (await gateIn(a)) || 'none', (await gateIn(b)) || 'none')
   add('state', a.enabled ? 'on' : 'paused', b.enabled ? 'on' : 'paused')
+  add('Home Assistant', homeLine(a), homeLine(b))
+  add('Monarch', moneyLine(a), moneyLine(b))
   return out
 }
+
+/** Where a routine's results are told, in the card's words. */
+const resultsGo = (n) => (n.configured ? `${n.ntfy.configured ? 'ntfy' : 'Discord'}, when it is done or needs you` : 'Outpost only — no notifications are set up')
 
 /**
  * What the approval bar draws instead of the tool's input (ui-conversation.md): the routine
@@ -308,9 +516,9 @@ async function routineCard(action, r, { changes, next = upcoming(r), layout = nu
     // A blank model starts a run on DEFAULT_MODEL (`createWorkspace`): the card names that one,
     // not "default", so the person approves the model the run will actually use.
     model: r.model || DEFAULT_MODEL,
-    mayDo: r.permissionMode === 'dontAsk' ? 'Never asks: anything not allowed outright is refused' : `Permission mode ${r.permissionMode}, set on the routine's page`,
+    mayDo: `${r.permissionMode === 'dontAsk' ? 'Never asks: anything not allowed outright is refused' : `Permission mode ${r.permissionMode}, set on the routine's page`}${r.changesHome ? '. Changes Home Assistant without asking' : ''}${r.readsMonarch ? `. Reads Monarch Money: every account and transaction${r.changesMonarchInChat ? '' : ', never a change'}` : ''}${r.changesMonarchInChat ? '. Once a run needs you, its chat may read and change Monarch Money, each change asked first; the run itself never changes it' : ''}`,
     prompt: r.prompt,
-    results: (await notifySettings()).configured ? 'Discord, when it is done or needs you' : 'Outpost only — no Discord webhook is saved',
+    results: resultsGo(await notifySettings()),
     // With each step's `next`, so a routine that branches is drawn branching on the card too.
     steps: r.steps.map(({ id, title, detail, next }) => ({ id, title, ...(detail ? { detail } : {}), ...(next?.length ? { next } : {}) })),
     gate: await gateIn(r),
@@ -335,8 +543,9 @@ async function routineContext(grant) {
 
 /** Put the card to the person on this chat's bar; true on a yes, else the sentence to answer with. */
 async function askAboutRoutine(grant, question, yes, card) {
-  const decision = await awaitApproval(grant.workspaceId, { toolName: OUTPOST_ASK, input: { question, yes, card } })
+  const decision = await awaitApproval(grant.workspaceId, { toolName: OUTPOST_ASK, input: { question, yes, card }, signal: grant.signal })
   if (decision?.behavior === 'allow') return true
+  if (decision?.message === 'withdrawn') return HUNG_UP
   const undone = card.action === 'delete' ? 'nothing was deleted' : 'nothing was saved'
   return decision?.message === 'Nobody answered in time' ? `Nobody answered within ten minutes; ${undone}.` : `The owner said no; ${undone}.`
 }
@@ -376,26 +585,75 @@ async function loadTokens() {
   const raw = await readJsonFile(TOKENS_FILE, { aside: true })
   const loaded = new Map()
   for (const [t, rec] of Object.entries(raw?.tokens || {})) loaded.set(t, rec)
-  tokens = loaded
+  // Two first reads at once: the one that ends last must not drop what was minted on the other's map.
+  tokens ||= loaded
   return tokens
 }
 
-async function saveTokens() {
-  await fsp.mkdir(DATA_DIR, { recursive: true })
-  const tmp = `${TOKENS_FILE}.tmp`
-  await fsp.writeFile(tmp, JSON.stringify({ version: 1, tokens: Object.fromEntries(tokens) }, null, 2), { mode: 0o600 })
-  await fsp.rename(tmp, TOKENS_FILE)
-  await fsp.chmod(TOKENS_FILE, 0o600).catch(() => {})
+let savingTokens = Promise.resolve()
+
+/**
+ * One save at a time: a chat deleted as another was prepared shared the `.tmp`, the second rename
+ * found it gone, and that chat's preparation failed. Each writes what stands at its turn.
+ */
+function saveTokens() {
+  const job = savingTokens.then(async () => {
+    await fsp.mkdir(DATA_DIR, { recursive: true })
+    const tmp = `${TOKENS_FILE}.tmp`
+    await fsp.writeFile(tmp, JSON.stringify({ version: 1, tokens: Object.fromEntries(tokens) }, null, 2), { mode: 0o600 })
+    await fsp.rename(tmp, TOKENS_FILE)
+    await fsp.chmod(TOKENS_FILE, 0o600).catch(() => {})
+  })
+  savingTokens = job.catch(() => {})
+  return job
 }
 
 /** A token for a workspace, with the tool groups it may use. Replaces any earlier one. */
-export async function mintMcpToken(workspaceId, groups) {
+/**
+ * `unaskedHome`: a routine's run made to change Home Assistant (`changesHome`), whose writes go
+ * ahead with nobody to ask. Kept on the token, in the data dir no container mounts, and not read
+ * off the workspace's manifest at the call: a chat can write its own manifest.
+ *
+ * `monarchInChat`: a routine's run whose routine says `changesMonarchInChat`. It changes nothing
+ * while the run goes; `promoteMcpToken` reads it when the run is promoted to a chat. Kept here for
+ * the same reason as `unaskedHome`.
+ *
+ * `workInChat`: a walk test's run, which only reads, or a build run (lane.md); `promoteMcpToken`
+ * gives its chat what every chat has.
+ */
+export async function mintMcpToken(workspaceId, groups, { unaskedHome = false, monarchInChat = false, workInChat = false } = {}) {
   await loadTokens()
   for (const [t, rec] of tokens) if (rec.workspaceId === workspaceId) tokens.delete(t)
   const token = randomBytes(24).toString('base64url')
-  tokens.set(token, { workspaceId, groups: [...groups], createdAt: Date.now() })
+  tokens.set(token, { workspaceId, groups: [...groups], createdAt: Date.now(), ...(unaskedHome ? { unaskedHome: true } : {}), ...(monarchInChat ? { monarchInChat: true } : {}), ...(workInChat ? { workInChat: true } : {}) })
   await saveTokens()
   return token
+}
+
+/**
+ * A routine's run promoted to a chat (routines.md): a token minted `monarchInChat` gains Monarch's
+ * read and change groups, and nothing else does. The person is watching from then on, and every
+ * change still asks on the bar (`mayChangeMoney`), so the chat that reported a fix can make it
+ * without a new chat (integrations-monarch.md). The same token, so the session resumed in the
+ * chat's mode lists the tools with no new config. True when it granted them. A `workInChat`
+ * token gains what every chat has, which its run was not given (routines.md, *The walk test*), and
+ * loses `lane` and `review`, whose tools are a run's alone; a review's, which read one pull request, gains
+ * `github` for it.
+ */
+export async function promoteMcpToken(workspaceId) {
+  await loadTokens()
+  let granted = false
+  let changed = false
+  for (const rec of tokens.values()) {
+    if (rec.workspaceId !== workspaceId) continue
+    const more = [...(rec.workInChat ? ['work', 'homeassistant:read'] : []), ...(rec.groups.includes('review') ? ['github'] : []), ...(rec.monarchInChat ? ['monarch:read', 'monarch:write'] : [])]
+    if (!more.length) continue
+    rec.groups = [...new Set([...rec.groups.filter((g) => g !== 'lane' && g !== 'review'), ...more])]
+    changed = true
+    granted ||= Boolean(rec.monarchInChat)
+  }
+  if (changed) await saveTokens()
+  return granted
 }
 
 export async function revokeMcpTokens(workspaceId) {
@@ -417,6 +675,65 @@ export function mcpConfigFor({ url, token }) {
 
 // ── the tools ─────────────────────────────────────────────────────────────────────────
 
+/**
+ * The repo a GitHub write goes to: found as a read's is, and one in Settings › Repos — a repo
+ * added to a chat by its URL is there to be read (`add_repo`), and a write on it would go out
+ * in the owner's name.
+ */
+async function githubWriteRepo(grant, repo) {
+  const target = await work.githubRepoFor(grant.workspaceId, repo)
+  const key = (url) => {
+    const r = githubRepoOf(url)
+    return r ? `${r.owner}/${r.repo}`.toLowerCase() : ''
+  }
+  const wanted = key(target.url)
+  if (wanted && !(await listRepos()).some((r) => key(r.url) === wanted)) throw new Error(`${target.name} is not in Settings › Repos — it was added to be read, so nothing is written on it; add it there first`)
+  return target
+}
+
+const labelList = (names) => `${names.slice(0, LABELS_SHOWN).join(', ')}${names.length > LABELS_SHOWN ? `, …(${names.length - LABELS_SHOWN} more; github_issue lists them)` : ''}`
+
+const REPO = { type: 'string' }
+const LABELS = { type: 'array', items: { type: 'string' } }
+const NUMBERS = { type: 'array', items: { type: 'integer' } }
+
+/** What `github_issue_label`'s `ready` and `review` answer: every number asked for, labelled or why not. */
+function labelledAnswer(label, name, { asked, refused, labelled, not }) {
+  if (refused) return refused
+  const done = labelled.map((l) => `#${l.number}${l.removed.length ? ` (removed ${l.removed.join(' and ')})` : ''}${l.release ? ' (no review: the hold of their comment is off)' : ''}`)
+  return [
+    !asked ? 'Nobody was asked: none of these can be labelled.' : done.length ? `Labelled ${label} on ${name}: ${done.join(', ')}` : `Nothing was labelled on ${name}.`,
+    ...(not.length ? ['Not labelled:', ...not.map((n) => `#${n.number} — ${n.why}`)] : []),
+  ].join('\n')
+}
+
+/**
+ * What each chat last read of an issue, which an edit is checked against (`githubIssueEdit`). In
+ * memory: after a restart the chat reads it again. The oldest go past `ISSUES_KEPT`.
+ */
+const issuesRead = new Map()
+const ISSUES_KEPT = 500
+const readKey = (grant, url, number) => `${grant.workspaceId} ${url} ${Number(number)}`
+function noteRead(key, seen) {
+  // A later read that cut the same words takes nothing from an earlier one that gave them all.
+  const was = issuesRead.get(key)
+  issuesRead.delete(key)
+  issuesRead.set(key, was?.mark === seen.mark && was.whole ? was : seen)
+  if (issuesRead.size > ISSUES_KEPT) issuesRead.delete(issuesRead.keys().next().value)
+}
+
+/**
+ * The `PreToolUse` answer that refuses a subagent's call to label `ready` or `review`: the person tells
+ * the chat to ask, not the agents it sends out, and only the hook says which is calling
+ * (`agent_id`) — the MCP call does not. Else null. Whether the session is one Outpost started is
+ * the caller's to ask, as `waitDecision`'s is.
+ */
+export function readyDecision(payload) {
+  if (payload?.hook_event_name !== 'PreToolUse' || !payload.agent_id) return null
+  if (payload.tool_name !== `mcp__${SERVER_NAME}__github_issue_label` || (payload.tool_input?.ready === undefined && payload.tool_input?.review === undefined)) return null
+  return { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Outpost refused this: a subagent may not ask for agent:ready or agent:review. The main conversation asks, when the person says to.' }
+}
+
 /** The parameter a cut read is continued with (caps.mjs `lineWindow`): one schema, so both reads say it alike. */
 const OFFSET = { type: 'integer', description: 'First line; negative for the last lines' }
 
@@ -434,7 +751,7 @@ const TOOLS = {
       required: ['tool_name', 'input'],
     },
     async run({ tool_name, input, tool_use_id }, grant) {
-      const decision = await awaitApproval(grant.workspaceId, { toolName: tool_name, input, toolUseId: tool_use_id })
+      const decision = await awaitApproval(grant.workspaceId, { toolName: tool_name, input, toolUseId: tool_use_id, signal: grant.signal })
       return JSON.stringify(decision)
     },
   },
@@ -445,7 +762,7 @@ const TOOLS = {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'The work in a few words, like "fix toast position"' },
-        repo: { type: 'string', description: 'One repo, by id or name; omit for all' },
+        repo: { type: 'string', description: 'By id or name' },
       },
       required: ['name'],
     },
@@ -505,7 +822,7 @@ const TOOLS = {
   },
   push: {
     description:
-      "Push committed work the way the repo is set to: merges the latest main in first (a conflict stops it and names the files: resolve, commit, push again), then lands it on main, pushes the branch, or runs the owner's steps; the answer says which.",
+      "Push committed work as the repo is set: merges the latest main in (a conflict stops it and names the files: resolve, commit, push again), then lands it on main, pushes the branch, opens or updates its pull request, or runs the owner's steps.",
     inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'One repo, by id or name; omit for all' } } },
     async run({ repo = '' }, grant) {
       if (!work.pushWork) return 'Pushing is not available on this server.'
@@ -513,26 +830,31 @@ const TOOLS = {
       // Said only where a build can be heard of at all, so a chat without Jenkins is not told to wait on one.
       const j = (await integrationsView()).jenkins
       const canWait = (grant.groups || []).includes('jenkins:read')
-      const follow = (j.configured || j.notifyConfigured) && r.results.some((x) => !x.nothing) ? `\nAny Jenkins build of what was pushed reports back to this chat: you are woken if it fails${canWait ? ', or call jenkins_wait to wait for it now' : ''}.` : ''
+      const follow = (j.configured || j.notifyConfigured) && r.results.some((x) => x.commit) ? `\nAny Jenkins build of what was pushed reports back to this chat: you are woken if it fails${canWait ? ', or call jenkins_wait to wait for it now' : ''}.` : ''
       return (
         r.results
         .map((x) =>
           x.nothing
             ? `${x.repo}: nothing to push — ${x.reason}`
+            : x.refused
+              ? x.refused
             : x.mode === 'main'
               ? `${x.repo}: ${x.branch} merged with the latest ${x.base}, pushed, and landed on ${x.base}`
+              : x.mode === 'pr'
+                ? `${x.repo}: ${x.branch} merged with the latest ${x.base} and pushed; ${x.pr ? `${x.pr.existing ? 'updated the open' : 'opened'} pull request #${x.pr.number}: ${x.pr.url}` : `no pull request could be opened (${x.noPr}) — push again`}; ${x.base} left as it is`
               : x.mode === 'custom'
                 ? `${x.repo}: ${x.branch} merged with the latest ${x.base} and pushed; ${x.did.join('; ')}`
                 : `${x.repo}: ${x.branch} merged with the latest ${x.base} and pushed; ${x.base} left as it is`
           )
           .map((line, i) => (r.results[i].updated ? `${line}\n  Branches updated: ${r.results[i].updated.join(', ')}` : line))
+          .map((line, i) => [line, ...standardNotes(r.results[i])].join('\n'))
           .join('\n') + follow
       )
     },
   },
   add_repo: {
     description:
-      'Check out another repo in this chat at the latest of its main branch: a catalogue repo or a git URL. One not in the catalogue is read-only: push and pull requests are refused.',
+      'Check out another repo in this chat at the latest of its main branch: catalogue or git URL. One not in the catalogue is read-only: push and pull requests are refused.',
     inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'Catalogue id or name, or a git URL' } }, required: ['repo'] },
     async run({ repo }, grant) {
       if (!work.addRepo) return 'Adding a repo is not available on this server.'
@@ -545,12 +867,12 @@ const TOOLS = {
   },
   github_open_pull_request: {
     description:
-      "Open a pull request for the work branch, against main or `base`. Merges the base in and pushes first; one already open for the branch is answered, not duplicated.",
+      "Open a pull request for the work branch, against main or `base`. Merges the base in and pushes first; one already open is answered.",
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string', description: 'By id or name, when the chat has several' },
-        base: { type: 'string', description: 'Omit for main' },
+        base: { type: 'string' },
         title: { type: 'string' },
         body: { type: 'string' },
       },
@@ -558,12 +880,12 @@ const TOOLS = {
     async run({ repo = '', base = '', title = '', body = '' }, grant) {
       if (!work.openPullRequest) return 'Pull requests are not available on this server.'
       const r = await work.openPullRequest(grant.workspaceId, { repo, base, title, body })
-      return `${r.pr.existing ? 'Already open' : 'Opened'}: #${r.pr.number} ${r.branch} → ${r.base}\n${r.pr.url}`
+      return [`${r.pr.existing ? 'Already open' : 'Opened'}: #${r.pr.number} ${r.branch} → ${r.base}`, r.pr.url, ...standardNotes(r)].join('\n')
     },
   },
   github_merge_pull_request: {
     description:
-      "Merge a pull request on this chat's repo: the one it opened, or `number`. Asks the person first; GitHub's own rules (reviews, checks) still apply.",
+      "Merge this chat's pull request, or `number` on its repo. Asks the person first; GitHub's rules (reviews, checks) still apply.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -578,6 +900,85 @@ const TOOLS = {
       if (r.already) return `#${r.pr.number} is already merged.`
       if (!r.ok) return r.refused
       return `Merged #${r.pr.number} ${r.pr.head} → ${r.pr.base} (${r.method}), ${String(r.sha).slice(0, 7)}.`
+    },
+  },
+  github_issue_create: {
+    description: 'File a GitHub issue, never agent:ready. `number` rewrites a PR, or an issue with no agent: label, you read.',
+    inputSchema: {
+      type: 'object',
+      properties: { number: { type: 'integer' }, title: { type: 'string' }, body: { type: 'string' }, labels: LABELS, blockedBy: { type: 'array', items: { type: 'integer' } }, repo: REPO },
+    },
+    async run({ number, title, body, labels, blockedBy, repo = '' }, grant) {
+      const target = await githubWriteRepo(grant, repo)
+      if (number !== undefined) {
+        if (labels?.length || blockedBy?.length) throw new Error('With `number` only `title` and `body` change; labels are github_issue_label\'s. Nothing was changed.')
+        const key = readKey(grant, target.url, number)
+        const r = await githubIssueEdit(target.url, number, { title, body, seen: issuesRead.get(key) })
+        if (!r.changed.length) return `#${r.number} already reads that way; nothing was changed.`
+        noteRead(key, r.seen)
+        return `Edited the ${r.changed.join(' and ')} of #${r.number} on ${target.name}: ${r.url}`
+      }
+      const r = await githubIssueCreate(target.url, { title, body, labels, blockedBy })
+      return [
+        `Filed #${r.number} on ${target.name}: ${r.url}`,
+        ...(r.labels.length ? [`Labels: ${labelList(r.labels)}`] : []),
+        ...(r.blockedBy.length ? [`Blocked by ${r.blockedBy.map((n) => `#${n}`).join(', ')}`] : []),
+        ...(r.unlinked.length ? [`The issue is filed, do not file it again. Not recorded as blocking it: ${r.unlinked.map((u) => `#${u.number}`).join(', ')} — ${r.unlinked[0].why}`] : []),
+      ].join('\n')
+    },
+  },
+  github_issue_comment: {
+    description: 'Comment on an issue or PR. `close` closes it, asking the person.',
+    inputSchema: { type: 'object', properties: { number: { type: 'integer' }, body: { type: 'string' }, close: { type: 'string', enum: ['completed', 'not_planned'] }, repo: REPO }, required: ['number'] },
+    async run({ number, body, close, repo = '' }, grant) {
+      const target = await githubWriteRepo(grant, repo)
+      if (close !== undefined) {
+        const r = await githubCloseOnYes(target.url, number, { reason: close, comment: body, name: target.name, ask: (q, yes, card) => askPerson(grant, q, yes, card) })
+        return r.refused || `Closed ${r.pull ? 'pull request ' : ''}#${r.number} on ${target.name} ${r.pull ? 'unmerged, its branch kept' : `as ${close}`}${body ? ', with the comment' : ''}.`
+      }
+      const r = await githubIssueComment(target.url, number, body)
+      return `Commented on #${r.number}: ${r.url}`
+    },
+  },
+  github_issue_label: {
+    description: "Add or remove labels on an issue or PR; agent:ready only by `ready`, agent:review by `review`; both ask.",
+    inputSchema: { type: 'object', properties: { number: { type: 'integer' }, add: LABELS, remove: LABELS, ready: NUMBERS, review: NUMBERS, repo: REPO } },
+    async run({ number, add, remove, ready, review, repo = '' }, grant) {
+      const target = await githubWriteRepo(grant, repo)
+      if (ready !== undefined || review !== undefined) {
+        const label = ready !== undefined ? 'agent:ready' : 'agent:review'
+        if (number !== undefined || add !== undefined || remove !== undefined || (ready !== undefined && review !== undefined)) throw new Error(`\`${ready !== undefined ? 'ready' : 'review'}\` goes with no \`number\`, \`add\`, \`remove\` or other list. Nothing was changed.`)
+        const r = await githubLabelOnYes(target.url, ready ?? review, { label, name: target.name, ask: (q, yes, card) => askPerson(grant, q, yes, card), reviewStart: work.reviewStart })
+        return labelledAnswer(label, target.name, r)
+      }
+      const r = await githubIssueLabel(target.url, number, { add, remove })
+      return [`#${r.number} labels now: ${labelList(r.labels) || 'none'}`, ...(r.absent.length ? [`Was not on it: ${labelList(r.absent)}`] : [])].join('\n')
+    },
+  },
+  github_pull_review: {
+    description: "Review a PR, default this chat's. On one's own, posts a comment stating the verdict.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        number: { type: 'integer' },
+        verdict: { type: 'string', enum: ['approve', 'request_changes', 'comment'] },
+        body: { type: 'string' },
+        comments: {
+          type: 'array',
+          items: { type: 'object', properties: { path: { type: 'string' }, line: { type: 'integer', description: 'New-file line in the diff' }, body: { type: 'string' } }, required: ['path', 'line', 'body'] },
+        },
+        repo: REPO,
+      },
+      required: ['verdict', 'body'],
+    },
+    async run({ number = 0, verdict, body, comments, repo = '' }, grant) {
+      const target = await githubWriteRepo(grant, repo)
+      const n = Number(number) || target.pr || (await githubPull(target.url, { branch: target.branch })).number
+      const r = await githubPullReview(target.url, n, { verdict, body, comments })
+      const lines = r.comments ? `, ${r.comments} line comment${r.comments === 1 ? '' : 's'}` : ''
+      return r.asComment
+        ? `Posted on #${r.number} as a comment review, not as ${verdict}: the saved token's account opened this pull request, and GitHub lets no author approve or request changes on their own. Its first line is "Outpost verdict: ${verdict}"${lines}: ${r.url}`
+        : `Reviewed #${r.number} (${verdict})${lines}: ${r.url}`
     },
   },
   // A repo's data (its `.outpost/data.json`, workspaces/datasets.mjs): where each dataset is for
@@ -596,6 +997,27 @@ const TOOLS = {
       return repos
         .map((r) => `${r.name}: ${word[r.state] || r.state}${r.error ? ` — ${r.error}` : ''}${r.state === 'failed' && r.log ? `\n${r.log}` : ''}`)
         .join('\n')
+    },
+  },
+  // The repo standard on this chat's checkout (workspaces-git.md, *The push gate*).
+  standard_check: {
+    description: 'Repo standard to-do list by level, for this checkout now, uncommitted work too.',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'By id or name, when the chat has several' }, offset: OFFSET } },
+    async run({ repo = '', offset = 1 }, grant) {
+      if (!work.checkStandard) return 'The repo standard is not available on this server.'
+      const w = lineWindow(await work.checkStandard(grant.workspaceId, { repo }), offset)
+      return w.text + windowNote(w)
+    },
+  },
+  // What Settings › Repos holds for a repo of this chat's (workspaces/repo-settings.mjs), so a chat
+  // need not ask the person. Read-only, and no value of the Environment's is in it.
+  repo_settings: {
+    description: 'A repo’s saved Settings › Repos entry, without secret values.',
+    inputSchema: { type: 'object', properties: { repo: REPO, offset: OFFSET } },
+    async run({ repo = '', offset = 1 }, grant) {
+      if (!work.repoSettings) return 'Repo settings are not available on this server.'
+      const w = lineWindow(await work.repoSettings(grant.workspaceId, { repo }), offset)
+      return w.text + windowNote(w)
     },
   },
   data_list: {
@@ -638,7 +1060,8 @@ const TOOLS = {
     async run({ dataset, source = '', repo = '' }, grant) {
       if (!work.snapshotForChat) return 'Data is not available on this server.'
       const r = await work.snapshotForChat(grant.workspaceId, { repo, dataset, source })
-      return `${r.repo}: ${r.dataset} from ${r.source} at ${r.path} — scrubbed, ${r.checks} check${r.checks === 1 ? '' : 's'} passed. ${r.env} in .env.local points at it; restart the app to pick it up.`
+      const points = r.unwritten ? `${r.unwritten} So start the app with ${r.env} set to that path: the file may still point elsewhere.` : `${r.env} in .env.local points at it; restart the app to pick it up.`
+      return `${r.repo}: ${r.dataset} from ${r.source} at ${r.path} — scrubbed, ${r.checks} check${r.checks === 1 ? '' : 's'} passed. ${points}`
     },
   },
   data_publish: {
@@ -770,7 +1193,7 @@ const TOOLS = {
           [
             `${r.name} — id ${r.id}, ${r.enabled ? 'on' : 'paused'}`,
             `  ${whenIn(r)}, ${tzOf(r)}; ${r.next?.length ? `next ${isoIn(r.next[0], tzOf(r))}` : 'no run ahead'}`,
-            `  ${repos} · model ${r.model || DEFAULT_MODEL}${r.permissionMode === 'dontAsk' ? '' : ` · mode ${r.permissionMode}`} · ${last ? `last run ${outcome} ${isoIn(last.at, tzOf(r))}` : 'never run'}`,
+            `  ${repos} · model ${r.model || DEFAULT_MODEL}${r.permissionMode === 'dontAsk' ? '' : ` · mode ${r.permissionMode}`}${r.changesHome ? ' · changes Home Assistant' : ''}${r.readsMonarch ? ' · reads Monarch' : ''}${r.changesMonarchInChat ? ' · changes Monarch in its chat' : ''} · ${last ? `last run ${outcome} ${isoIn(last.at, tzOf(r))}` : 'never run'}`,
             ...(id ? [`  gate: ${(await gateIn(r)) || 'none'}`, `  steps: ${r.steps.map((s) => `${s.id} ${s.title}`).join('; ')}`, `  prompt: ${r.prompt}`] : []),
           ].join('\n')
         )
@@ -785,13 +1208,16 @@ const TOOLS = {
       properties: {
         name: { type: 'string' },
         prompt: { type: 'string', description: 'For a run nobody watches: it cannot ask anything, and whatever is not allowed outright is refused' },
-        cron: { type: 'string', description: 'Five fields in tz, like "15 16 * * 1-5"' },
+        cron: { type: 'string', description: 'Five fields in tz, like "0 9 * * 1-5"' },
         at: { type: 'string', description: 'Once instead: ISO 8601 with an offset' },
         tz: { type: 'string', description: "The person's IANA timezone; ask them if you are not sure" },
         repos: { type: 'array', items: { type: 'string' }, description: "Ids or names; default this chat's" },
         model: { type: 'string', description: "Default this chat's" },
         steps: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, detail: { type: 'string' } } }, description: 'The plan, in order; default one step' },
         gate: { type: ['array', 'null'], items: { type: 'string' }, description: 'Run only if a chat was active, or main moved on these repos, since the last run' },
+        changes_home: { type: 'boolean', description: 'Runs may change Home Assistant' },
+        reads_monarch: { type: 'boolean', description: 'Runs may read Monarch Money' },
+        changes_monarch_in_chat: { type: 'boolean', description: 'Once a run needs the person, its chat may change Monarch' },
       },
       required: ['name', 'prompt', 'tz'],
     },
@@ -820,6 +1246,9 @@ const TOOLS = {
         steps: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, detail: { type: 'string' } } } },
         gate: { type: ['array', 'null'], items: { type: 'string' } },
         enabled: { type: 'boolean' },
+        changes_home: { type: 'boolean' },
+        reads_monarch: { type: 'boolean' },
+        changes_monarch_in_chat: { type: 'boolean' },
       },
       required: ['id'],
     },
@@ -887,8 +1316,9 @@ const TOOLS = {
       return work.chatsDigest({ since: from, maxBytes: cap }, grant)
     },
   },
+  // Named for the only service there was: the name is in people's permission rules and prompts.
   discord_send: {
-    description: "Post a message to the owner's Discord, as this chat, through the webhook in Outpost's settings. Only when the person asked to be told there.",
+    description: "Message the person outside Outpost, as this chat, through whichever service its settings name. Only when they asked to be told there.",
     inputSchema: {
       type: 'object',
       properties: { message: { type: 'string', description: 'Markdown, read on a phone: a table is sent as a list; cut at 3,500 characters' }, title: { type: 'string', description: 'Default "From <chat>"' } },
@@ -897,20 +1327,21 @@ const TOOLS = {
     async run({ message, title = '' }, grant) {
       const text = trim(message)
       if (!text) throw new Error('The message is empty')
-      if (!(await notifySettings()).configured) return 'No Discord webhook is saved in Settings › Notifications, so nothing was sent.'
+      // Asks no provider: `notify` reads the keys once, and an outage is not waited out twice.
+      if (!(await notifyConfigured())) return 'Nothing is set up in Settings › Notifications, so nothing was sent.'
       const now = Date.now()
       const recent = (sent.get(grant.workspaceId) || []).filter((at) => now - at < HOUR_MS)
       if (recent.length >= SENDS_PER_HOUR) return `Not sent: this chat has sent ${SENDS_PER_HOUR} in the last hour. Put what is left in one message, later.`
       const thread = roster ? (await roster()).threads.find((t) => t.workspace?.id === grant.workspaceId) : null
       const r = await notify({ event: 'chat-message', thread, label: thread ? '' : 'A chat', title: trim(title).slice(0, 200), message: text })
-      if (!r.ok) throw new Error(`Discord did not take it: ${r.error}`)
+      if (!r.ok) throw new Error(r.missed ? `ntfy did not take it: ${r.missed}. Nor did Discord: ${r.error}` : `${r.via || 'Outpost'} did not take it: ${r.error}`)
       sent.set(grant.workspaceId, [...recent, now])
-      return 'Sent to Discord.'
+      return r.missed ? `Sent to Discord, since ntfy did not take it: ${r.missed}.` : `Sent to ${r.via}.`
     },
   },
   memory_search: {
     description:
-      "Search what was said in every chat on this machine, the per-repo memory and the catalogued repos' docs.",
+      "Search what was said in every chat on this machine, the per-repo memory, the person's topics and the catalogued repos' docs.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -926,7 +1357,7 @@ const TOOLS = {
       return hits
         .map((h, i) => {
           const when = h.at ? new Date(h.at).toISOString().slice(0, 10) : ''
-          const where = h.kind === 'doc' ? `${h.ref?.repo || ''}:${h.ref?.path || ''}` : h.kind === 'memory' ? `memory/${h.ref?.file || ''}` : `chat ${h.ref?.sessionId?.slice(0, 8) || ''}`
+          const where = h.kind === 'doc' ? `${h.ref?.repo || ''}:${h.ref?.path || ''}` : h.kind === 'memory' ? (h.ref?.project === TOPIC_PROJECT ? `topic ${String(h.ref?.file || '').replace(/\.md$/, '')}, memory_load for all of it` : `memory/${h.ref?.file || ''}`) : `chat ${h.ref?.sessionId?.slice(0, 8) || ''}`
           return `${i + 1}. [${h.kind}] ${h.title}${when ? ` (${when})` : ''} — ${where}\n   ${h.snippet.replace(/\s+/g, ' ')}`
         })
         .join('\n')
@@ -947,6 +1378,58 @@ const TOOLS = {
           .map((t) => `- ${t.title || 'Untitled'} — ${t.project || ''}${t.gitBranch ? ` @ ${t.gitBranch}` : ''}, ${new Date(t.lastActivityAt || 0).toISOString().slice(0, 16)}${t.running ? ', running' : ''}`)
           .join('\n') + (all.length > rows.length ? `\n…(${all.length - rows.length} older; a larger limit, up to 100, lists more)` : '')
       )
+    },
+  },
+  memory_load: {
+    description:
+      "A topic of the person's notes, whole, with its version; or \"profile\". Once a chat: it stays in the conversation.",
+    inputSchema: { type: 'object', properties: { topic: { type: 'string', description: 'A topic name, or "profile"' } }, required: ['topic'] },
+    async run({ topic = '' }) {
+      if (String(topic).trim().toLowerCase() === PROFILE_TOPIC) {
+        const p = await readProfile()
+        return `The profile (version ${p.version}${p.custom ? '' : ', the default'}). Every chat starts with it; this one already has it.\n\n${p.text || '(empty: the person chose none)'}`
+      }
+      const t = await readTopic(topic)
+      if (!t) {
+        const names = (await listTopics()).map((x) => x.name)
+        return `No topic "${topic}".${names.length ? ` Topics: ${names.join(', ')}.` : ' There are no topics yet.'}`
+      }
+      return `Topic ${t.name} (version ${t.version}, saved ${t.updated || 'at some point'}${t.by ? ` by ${t.by}` : ''}): ${t.description}\n\n${t.text || '(no notes yet)'}`
+    },
+  },
+  memory_save: {
+    description:
+      "Save a topic for later chats: text replaces the notes, or edits change them (each old found once). base is the version memory_load gave; a new topic has none and needs a description. \"profile\", what every chat starts with, asks the person.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        topic: { type: 'string', description: 'Lowercase letters, digits and dashes; or "profile"' },
+        base: { type: 'string', description: 'The version memory_load gave; none for a new topic' },
+        text: { type: 'string', description: 'The whole notes, replacing them' },
+        edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] }, description: 'Instead of text' },
+        description: { type: 'string', description: 'One line on what it covers; every chat sees it' },
+      },
+      required: ['topic'],
+    },
+    async run({ topic = '', base = '', text, edits, description }, grant) {
+      // Notes every later chat reads are not written where nobody is watching: a run that read
+      // mail or a web page could otherwise plant text in all of them.
+      const ctx = work.routineContextFor ? await work.routineContextFor(grant.workspaceId) : { unattended: true }
+      if (ctx.unattended) return 'A run with nobody watching does not save memory, so nothing was saved. Say in the run what should change, for the person to save.'
+      if (String(topic).trim().toLowerCase() === PROFILE_TOPIC) {
+        const now = await readProfile()
+        if (base !== now.version) return `The profile is at version ${now.version}${base ? `, not ${base}` : ''}: load it with memory_load first, and save with that version as base. Nothing was saved.`
+        const next = typeof text === 'string' ? text : Array.isArray(edits) && edits.length ? applyEdits(now.text, edits) : null
+        if (next === null) return 'Give the new profile as text, or edits to it. Nothing was saved.'
+        if (next.trim().length > PROFILE_MAX) return `That profile is ${next.trim().length} characters; the most is ${PROFILE_MAX}, since every chat carries it on every message. Move what matters only now and then into a topic. Nothing was saved.`
+        const lines = next.trim() ? next.trim().split('\n') : ['(empty: no profile at all)']
+        const answer = await askPerson(grant, 'Change your profile? Every chat starts with it, so this reaches every chat started from now on.', 'save it', { kind: 'files', title: 'The new profile', files: lines })
+        if (answer !== true) return answer
+        const saved = await saveProfile({ text: next, base })
+        return `Saved the profile (version ${saved.version}). Chats started from now on are given it; this one goes on with the one it started with.`
+      }
+      const saved = await saveTopic(topic, { text, edits, description, base, by: await chatTitle(grant) })
+      return `Saved topic ${saved.name} (version ${saved.version}). Later chats load it as it is now.`
     },
   },
   catalogue_list: {
@@ -986,19 +1469,81 @@ const TOOLS = {
       return `${w.text}${windowNote(w)}`
     },
   },
+  // Every github_* read takes a repo of this chat (its only one when none is named) or any
+  // catalogue repo (`githubRepoFor`); what other people wrote is scrubbed as a build log is.
   github_pull_status: {
-    description: "A catalogued repo's pull requests for a branch, or every open one: state, draft, the head's checks.",
-    inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'A repo id' }, branch: { type: 'string' } }, required: ['repo'] },
-    async run({ repo, branch = '' }) {
-      const r = await repoById(repo)
-      if (!r) return `No repo "${repo}" in the catalogue.`
-      const pulls = await githubPullStatus(r.url, branch)
-      if (!pulls.length) return branch ? `No pull request for ${branch}.` : 'No open pull requests.'
-      return pulls.map((p) => `#${p.number} ${p.title} — ${p.state}${p.draft ? ' (draft)' : ''}, ${p.head} → ${p.base}${p.checks ? `, checks ${p.checks}` : ''}\n   ${p.url}`).join('\n')
+    description:
+      "List a repo's pull requests, open by default, or a branch's: author, branch, labels, mergeable state (clean, blocked, behind, dirty, unstable), checks with failures named, GitHub auto-merge, Renovate's automerge line, dates.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: "Id or name; default this chat's" },
+        author: { type: 'string', description: 'A login; "renovate" matches renovate[bot]' },
+        label: { type: 'string' },
+        base: { type: 'string' },
+        branch: { type: 'string', description: "A head branch's, in any state" },
+        state: { type: 'string', enum: ['open', 'closed', 'all'] },
+        limit: { type: 'integer', description: `Up to ${PULLS_MAX}` },
+      },
+    },
+    async run({ repo = '', author = '', label = '', base = '', branch = '', state = 'open', limit = PULLS }, grant) {
+      const target = await work.githubRepoFor(grant.workspaceId, repo)
+      const want = Math.min(Math.max(Math.trunc(Number(limit)) || PULLS, 1), PULLS_MAX)
+      const r = await githubPulls(target.url, { author, label, base, branch, state, limit: want })
+      const filters = [author && `by ${author}`, label && `labelled ${label}`, base && `into ${base}`].filter(Boolean).join(', ')
+      if (!r.pulls.length) return `No ${branch ? `pull request for ${branch}` : `${state === 'all' ? '' : `${state || 'open'} `}pull requests`}${filters ? ` ${filters}` : ''} on ${target.name}.`
+      const day = (iso) => String(iso || '').slice(0, 10)
+      const line = (p) =>
+        `#${p.number} ${p.title} — ${p.state}${p.draft ? ' (draft)' : ''}, ${p.author}, ${p.head} → ${p.base}` +
+        `${p.labels.length ? `; ${p.labels.join(', ')}` : ''}; mergeable ${p.mergeable || 'unknown'}; checks: ${checksSummary(p.checks)}` +
+        `${p.autoMerge ? '; auto-merge on' : ''}${p.renovate ? `; Renovate automerge: ${p.renovate}` : ''}; opened ${day(p.created)}, updated ${day(p.updated)}`
+      const more = r.total - r.pulls.length
+      return [
+        ...r.pulls.map(line),
+        ...(more > 0 ? [`…(${more} more match${want < PULLS_MAX ? `; limit up to ${PULLS_MAX} shows more` : ''})`] : []),
+        ...(r.capped ? ['(only the newest hundred were read; narrow by base or branch for older ones)'] : []),
+        'github_pull reads one: its text, files, each check, and its diff.',
+      ].join('\n')
     },
   },
-  // The three below read a repo of this chat (its only one when none is named) or any
-  // catalogue repo (`githubRepoFor`); what other people wrote is scrubbed as a build log is.
+  github_pull: {
+    description:
+      "Read one pull request: its text (Renovate's release notes), changed files, each check's result, mergeable state. With diff, its diff instead, file by file, paged by offset; path keeps files under it.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        number: { type: 'integer' },
+        repo: { type: 'string', description: "Id or name; default this chat's" },
+        diff: { type: 'boolean' },
+        path: { type: 'string', description: 'With diff: a file or folder' },
+        offset: OFFSET,
+      },
+      required: ['number'],
+    },
+    async run({ repo = '', ...args }, grant) {
+      const { url } = await work.githubRepoFor(grant.workspaceId, repo)
+      return TOOLS.github_pull.read(url, args, (number, seen) => noteRead(readKey(grant, url, number), seen))
+    },
+    /** The same for a repo already decided: a review's, which names none (lane.mjs). */
+    async read(url, { number, diff = false, path: under = '', offset = 1 }, readText = () => {}) {
+      if (diff) {
+        const text = await githubPullDiff(url, number, { path: under })
+        if (!text) return under ? `#${number} changes nothing under ${under}.` : `#${number} changes no files.`
+        const w = lineWindow(text, offset)
+        return `${w.text}${windowNote(w)}`
+      }
+      const p = await githubPullDetail(url, number, { bodyChars: PULL_BODY_CHARS })
+      readText(p.number, p.seen)
+      const files = p.files.map((f) => `${f.name} (${f.status}, +${f.additions} −${f.deletions})`)
+      return [
+        `#${p.number} ${p.title} — ${p.state}${p.draft ? ' (draft)' : ''}, by ${p.author}, ${p.head} → ${p.base}${p.labels.length ? `; ${p.labels.join(', ')}` : ''}; mergeable ${p.mergeable || 'unknown'}${p.autoMerge ? '; auto-merge on' : ''}\n${p.url}`,
+        `Checks: ${p.checks.length ? p.checks.map((c) => `${c.name} ${c.result}`).join(', ') : 'none'}`,
+        `Files, +${p.additions} −${p.deletions}: ${files.join(', ')}${p.changedFiles > files.length ? `, …(${p.changedFiles - files.length} more)` : ''}`,
+        `${p.comments} comment${p.comments === 1 ? '' : 's'}${p.comments ? ' (github_pull_comments reads them)' : ''}. The diff: diff: true, or pull with branch ${p.head} and merge: false.`,
+        p.body || '(no description)',
+      ].join('\n\n')
+    },
+  },
   github_pull_comments: {
     description: "What was said on a pull request, oldest first: reviews' verdicts, line comments with file and line, the conversation. Default this chat's own pull request.",
     inputSchema: {
@@ -1057,20 +1602,35 @@ const TOOLS = {
     },
   },
   github_issue: {
-    description: 'Read a GitHub issue (or a pull request as one): title, state, labels, its text and its latest comments.',
+    description:
+      'Read a GitHub issue or PR: its text, labels and latest comments. With no number, list issues by priority, open by default.',
     inputSchema: {
       type: 'object',
       properties: {
         number: { type: 'integer' },
         repo: { type: 'string', description: "Id or name; default this chat's" },
         comments: { type: 'integer', description: `The latest this many, up to ${COMMENTS_MAX}` },
+        search: { type: 'string', description: 'Listing: words in the title' },
+        label: { type: 'string', description: 'Commas: all must match' },
+        author: { type: 'string' },
+        state: { type: 'string', enum: ['open', 'closed', 'all'] },
       },
-      required: ['number'],
     },
-    async run({ number, repo = '', comments = ISSUE_COMMENTS }, grant) {
+    async run({ number = 0, repo = '', comments = ISSUE_COMMENTS, search: words = '', label = '', author = '', state = 'open' }, grant) {
       const target = await work.githubRepoFor(grant.workspaceId, repo)
+      if (!number) {
+        const r = await githubIssues(target.url, { search: words, label, author, state, limit: ISSUES })
+        if (!r.issues.length) return `No ${state === 'all' ? '' : `${state || 'open'} `}issues${words ? ` titled with "${words}"` : ''}${label ? ` labelled ${label}` : ''}${author ? ` by ${author}` : ''} on ${target.name}.`
+        const more = r.total - r.issues.length
+        return [
+          ...r.issues.map((i) => `#${i.number} ${i.title} — ${i.state}, ${i.author}${i.labels.length ? `; ${i.labels.join(', ')}` : ''}; ${i.comments} comment${i.comments === 1 ? '' : 's'}, updated ${String(i.updated).slice(0, 10)}`),
+          ...(more > 0 ? [`…(${more} more match; search narrows)`] : []),
+          ...(r.capped ? ['(only the newest 300 issues and pull requests were read, so a more urgent or older one may be missing)'] : []),
+        ].join('\n')
+      }
       const want = Math.min(Math.max(Math.trunc(Number(comments)) || 0, 0), COMMENTS_MAX)
       const i = await githubIssue(target.url, number, { comments: want, chars: COMMENT_CHARS, bodyChars: ISSUE_CHARS })
+      noteRead(readKey(grant, target.url, i.number), i.seen)
       const meta = [i.labels.length ? `labels ${i.labels.join(', ')}` : '', i.assignees.length ? `assigned to ${i.assignees.join(', ')}` : ''].filter(Boolean).join('; ')
       const earlier = i.total - i.comments.length
       return [
@@ -1079,6 +1639,33 @@ const TOOLS = {
         ...(earlier > 0 ? [`…(${earlier} earlier comment${earlier === 1 ? '' : 's'}${want < COMMENTS_MAX ? `; comments up to ${COMMENTS_MAX} shows more` : ''})`] : []),
         ...i.comments.map((c) => `[${shortTime(c.at)}] ${c.who}:\n${c.body}`),
       ].join('\n\n')
+    },
+  },
+  github_queue: {
+    description: 'Outstanding issues: agent:ready ones in build order with why each waits, then held and other open ones.',
+    inputSchema: { type: 'object', properties: { repo: REPO } },
+    async run({ repo = '' }, grant) {
+      const target = await work.githubRepoFor(grant.workspaceId, repo)
+      const q = await issueQueue(target.url)
+      // The lane's own books: without them the queue is GitHub's alone.
+      const stacks = (await work.lane?.stacks?.(target.url).catch(() => null)) || { lines: [], top: () => null }
+      const waits = (i) => {
+        const top = stacks.top(i)
+        if (!top) return `waits: ${i.waits.join('; ')}`
+        return top.why ? `waits: ${i.waits.join('; ')}: ${top.why}` : `can be built on top of PR #${top.pr}`
+      }
+      const name = (i) => `#${i.number} ${i.title}`
+      const list = (head, items, max, line) => (items.length ? [head, ...items.slice(0, max).map(line), ...(items.length > max ? [`…(${items.length - max} more)`] : [])] : [])
+      return [
+        q.next ? `Next to build on ${target.name}: ${name(q.next)}` : `No issue on ${target.name} can be built now.`,
+        ...list('agent:ready, in order:', q.ready, QUEUE, (i) => `${i.priority} ${name(i)} — ${i.waits.length ? waits(i) : i.number === q.next.number ? 'next' : 'can be built'}`),
+        ...stacks.lines,
+        ...(q.unchecked ? [`…(${q.unchecked} more agent:ready not checked)`] : []),
+        ...list('Held by a label:', q.held, QUEUE, (i) => `${name(i)} — ${i.held.join(', ')}${i.ready ? ' (agent:ready)' : ''}`),
+        ...list(`Open without agent:ready: ${q.others.length}`, q.others, QUEUE_OTHERS, name),
+        ...(q.moreReady ? ['(only the oldest 300 agent:ready were read, so a more urgent one may be missing)'] : []),
+        ...(q.moreOpen ? ['(only the oldest 300 open issues and pull requests were read for the held and other lists)'] : []),
+      ].join('\n')
     },
   },
   jenkins_job_status: {
@@ -1096,7 +1683,7 @@ const TOOLS = {
       const s = await jenkinsJobStatus(job, { number, commit })
       const b = s.lastBuild
       if (!b) return `${s.job}: ${s.missing || 'no builds'}`
-      return `${s.job}: #${b.number} ${b.result} at ${new Date(b.at).toISOString().slice(0, 16)}${b.url ? ` ${b.url}` : ''}${s.inQueue ? ' (another queued)' : ''}`
+      return `${s.job}: #${b.number} ${b.result === NOT_BUILT ? NOT_BUILT_SAYS : b.result} at ${new Date(b.at).toISOString().slice(0, 16)}${b.url ? ` ${b.url}` : ''}${s.inQueue ? ' (another queued)' : ''}`
     },
   },
   jenkins_build_log: {
@@ -1108,16 +1695,17 @@ const TOOLS = {
         job: { type: 'string' },
         number: { type: ['number', 'string'], description: 'Default lastBuild; lastFailedBuild works' },
         lines: { type: 'number', description: 'Per failed stage, up to 400' },
+        raw: { type: 'boolean', description: 'Keep the [Pipeline] lines' },
       },
       required: ['job'],
     },
-    async run({ job, number = '', lines = 80 }) {
+    async run({ job, number = '', lines = 80, raw = false }) {
       const keep = Math.min(Math.max(Number(lines) || 80, 10), 400)
-      const r = await jenkinsBuildLog(job, number, { lines: keep, bytes: keep * LOG_LINE_BYTES })
+      const r = await jenkinsBuildLog(job, number, { lines: keep, bytes: keep * LOG_LINE_BYTES, posted: postedFailed, raw: raw === true })
       const head = `${r.job} #${r.number} ${r.result}${r.failed.length ? ` — failed at ${r.failed.join(', ')}` : ''}${r.url ? `\n${r.url}` : ''}${r.cut ? '\n(the log is long; only its end was read)' : ''}`
       // Each part says when it is not all its stage printed, and how to see more of it.
       const more = (p) => (p && p.lines < p.of ? `\n…(the last ${p.lines} of ${p.of} lines${keep < 400 ? '; lines up to 400 shows more' : ''})` : '')
-      const body = r.sections.length ? r.sections.map((s) => `── ${s.stage} ──\n${s.text}${more(s)}`).join('\n\n') : `── the end of the log ──\n${r.tail}${more(r.tailLines)}`
+      const body = r.sections.length ? r.sections.map((s) => `── ${s.stage} ──\n${s.text}${more(s)}`).join('\n\n') : `── ${r.failed.length ? `the end of the whole log; the job says it failed at ${r.failed.join(', ')}` : 'the end of the log'} ──\n${r.tail}${more(r.tailLines)}`
       return `${head}\n\n${body}`
     },
   },
@@ -1148,7 +1736,13 @@ const TOOLS = {
         : '  none'
       const builds = j.builds.map((b) => `  #${b.number} ${b.result} ${new Date(b.at).toISOString().slice(0, 16)} (${Math.round((b.durationMs || 0) / 1000)} s)`).join('\n') || '  none'
       const branches = j.branches.slice(0, BRANCH_CAP).join(', ') + (j.branches.length > BRANCH_CAP ? ` …and ${j.branches.length - BRANCH_CAP} more` : '')
-      return `${j.job}${j.buildable ? '' : ' (disabled)'}${j.inQueue ? ' (a build is queued)' : ''}\nParameters:\n${params}\nRecent builds:\n${builds}${j.branches.length ? `\nBranches (address one as ${j.job}/<branch>): ${branches}` : ''}`
+      const s = j.source
+      const runs = s.unreadable
+        ? `What it runs, who made it: ${s.unreadable}`
+        : `Runs: ${s.kind === 'pipeline-scm' ? `${s.repo ? `${s.repo}@${s.branch} ` : ''}${s.script}` : KIND_SAYS[s.kind]}\nMade by ${s.madeBy === 'outpost' ? 'Outpost' : 'hand'}`
+      const never = j.kind === 'job' && !j.builds.length ? '\nNever built' : ''
+      const under = j.kind === 'folder' ? `Jobs (address one as ${j.job}/<job>)` : `Branches (address one as ${j.job}/<branch>)`
+      return `${j.job}${j.buildable ? '' : ' (disabled)'}${j.inQueue ? ' (a build is queued)' : ''}\n${runs}${never}\nParameters:\n${params}\nRecent builds:\n${builds}${j.branches.length ? `\n${under}: ${branches}` : ''}`
     },
   },
   jenkins_abort: {
@@ -1180,13 +1774,24 @@ const TOOLS = {
     },
     async run({ job = '', number = 0 }, grant) {
       const r = await waitFor(grant.workspaceId, { job, number }, undefined, grant.signal)
-      if (r.error) return r.error
-      const what = r.watch.job ? `${r.watch.job}${r.watch.number ? ` #${r.watch.number}` : ''}` : `the build of ${r.watch.commit.slice(0, 7)}`
-      if (!r.result) return `${what} has not reported yet after nine minutes. Call jenkins_wait again to keep waiting, or carry on — you are woken if it fails.`
-      return `${describeResult(r.result)}${r.result.url ? `\n${r.result.url}` : ''}`
+      return r.error || waitAnswer(r, { job })
     },
   },
+  // Home Assistant's, kept in their own module (homeassistant/tools.mjs).
+  ...HA_TOOLS,
+  // Monarch's likewise (monarch/tools.mjs).
+  ...MONARCH_TOOLS,
+  // Google's likewise (google/tools.mjs).
+  ...GOOGLE_TOOLS,
+  // Cloudflare's likewise (cloudflare/tools.mjs).
+  ...CLOUDFLARE_TOOLS,
+  // Making Jenkins jobs likewise (jenkins-jobs.mjs).
+  ...JENKINS_JOB_TOOLS,
 }
+
+/** A lane run's own tools, where their names are other groups' too: a build reads any pull request, a review its own. */
+const LANE_TOOLS = laneTools(() => work, TOOLS, OFFSET)
+const toolOf = (name, groups = []) => (((groups.includes('lane') && LANE.includes(name)) || (groups.includes('review') && REVIEW.includes(name))) && LANE_TOOLS[name]) || TOOLS[name]
 
 function allowedTools(groups) {
   const names = new Set()
@@ -1209,6 +1814,8 @@ export const toolRulesFor = (groups) => (allowedTools(groups).length ? [`mcp__${
 /**
  * What `initialize` tells the session about this server. The CLI puts it in the system prompt
  * of every session with Outpost's tools, so it is part of the fixed overhead (server/tokens.ts).
+ * A session granted the memory tools is told the person's topics after it (`memoryRule`), read
+ * at its start, so a topic saved since reaches the next chat, not this one.
  */
 export const MCP_INSTRUCTIONS =
   'Outpost, the harness running this session. memory_search answers from past chats, memory and repo docs, and what an earlier chat decided, without cloning anything.'
@@ -1219,7 +1826,7 @@ export const MCP_INSTRUCTIONS =
  * may offer fewer, since `usableTools` drops what is not configured.
  */
 export const offeredTools = (groups) =>
-  allowedTools(groups).map((n) => ({ name: `mcp__${SERVER_NAME}__${n}`, description: TOOLS[n].description, input_schema: TOOLS[n].inputSchema }))
+  allowedTools(groups).map((n) => ({ name: `mcp__${SERVER_NAME}__${n}`, description: toolOf(n, groups).description, input_schema: toolOf(n, groups).inputSchema }))
 
 // ── the wire ──────────────────────────────────────────────────────────────────────────
 
@@ -1305,16 +1912,18 @@ export async function handleMcp(req, res) {
   } catch {
     return reply(res, 400, rpcError(null, -32700, 'Parse error'))
   }
-  // The caller hanging up before the answer — an interrupted turn, a session ended — aborts
-  // anything that would otherwise wait on its behalf: `jenkins_wait` withdraws its wait, so the
-  // result goes by the repo's rule instead of to a call nobody is holding. A server that is
-  // stopping runs none of this (nothing here handles SIGTERM), which is what lets a wait cut
-  // off by a restart still wake its chat (jenkins-results.mjs).
+  // A call whose caller has gone aborts anything that would otherwise wait on its behalf:
+  // `jenkins_wait` withdraws its wait, so the result goes by the repo's rule instead of to a call
+  // nobody is holding, and a card on the approval bar is taken back. A caller goes two ways: it
+  // hangs up (a session ended), or, its turn interrupted, keeps the connection open and says
+  // `notifications/cancelled` (CLI 2.1.356) — heeding only the first left a card up that a late
+  // Yes still acted on. A server that is stopping runs none of this (nothing here handles
+  // SIGTERM), which is what lets a wait cut off by a restart still wake its chat
+  // (jenkins-results.mjs).
   const hangUp = new AbortController()
   res.on('close', () => {
     if (!res.writableEnded) hangUp.abort()
   })
-  const call = { ...grant, signal: hangUp.signal }
   // A batch is answered one by one; a notification (no id) is accepted and answered with nothing.
   const messages = Array.isArray(msg) ? msg : [msg]
   const answers = []
@@ -1323,12 +1932,29 @@ export async function handleMcp(req, res) {
       answers.push(rpcError(m?.id, -32600, 'Invalid request'))
       continue
     }
-    if (m.id === undefined) continue
-    answers.push(await dispatch(m, call))
+    if (m.id === undefined) {
+      if (m.method === 'notifications/cancelled') running.get(callKey(grant, m.params?.requestId))?.abort()
+      continue
+    }
+    const key = callKey(grant, m.id)
+    const cancel = new AbortController()
+    running.set(key, cancel)
+    try {
+      answers.push(await dispatch(m, { ...grant, signal: AbortSignal.any([hangUp.signal, cancel.signal]) }))
+    } finally {
+      if (running.get(key) === cancel) running.delete(key)
+    }
   }
   if (!answers.length) return reply(res, 202)
   return reply(res, 200, Array.isArray(msg) ? answers : answers[0])
 }
+
+/**
+ * The calls being answered, for `notifications/cancelled` to find. A request id is its client's
+ * own count, so it is kept per chat: one chat cancels none of another's.
+ */
+const running = new Map()
+const callKey = (grant, id) => JSON.stringify([grant.workspaceId, id])
 
 async function dispatch(m, grant) {
   // What the workspace was granted, less what cannot work right now: a GitHub tool with no
@@ -1344,7 +1970,7 @@ async function dispatch(m, grant) {
           protocolVersion: typeof m.params?.protocolVersion === 'string' ? m.params.protocolVersion : PROTOCOL,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: '1' },
-          instructions: MCP_INSTRUCTIONS,
+          instructions: names.includes('memory_load') ? `${MCP_INSTRUCTIONS}\n\n${await currentMemoryRule()}`.trim() : MCP_INSTRUCTIONS,
         },
       }
     case 'ping':
@@ -1353,16 +1979,48 @@ async function dispatch(m, grant) {
       return {
         jsonrpc: '2.0',
         id: m.id,
-        result: { tools: names.map((n) => ({ name: n, description: TOOLS[n].description, inputSchema: TOOLS[n].inputSchema })) },
+        result: { tools: names.map((n) => ({ name: n, description: toolOf(n, grant.groups).description, inputSchema: toolOf(n, grant.groups).inputSchema })) },
       }
     case 'tools/call': {
       const name = String(m.params?.name || '')
       if (!names.includes(name)) return rpcError(m.id, -32602, `Unknown tool "${name}"`)
       try {
-        // A Jenkins tool reaches only the jobs this chat may use (integrations-ci.md): asked here,
-        // once, rather than in each tool, so a tool added later cannot forget it.
-        if (JOB_TOOLS.has(name)) await mayUseJob(name, String(m.params?.arguments?.job || ''), grant)
-        const text = await TOOLS[name].run(m.params?.arguments || {}, grant)
+        // Starting or stopping a Jenkins job goes by its level (integrations-ci-levels.md): asked
+        // here, once, rather than in each tool, so a tool added later cannot forget it.
+        if (START_JOB_TOOLS.has(name)) {
+          const args = await mayStartJob(name, m.params?.arguments || {}, grant)
+          return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: String(await TOOLS[name].run(args, grant)) }] } }
+        }
+        // A Home Assistant change asks unless the person asked for it, and a Monarch change always
+        // asks — here too, for the same reason.
+        if (HOME_WRITES.has(name) || MONEY_WRITES.has(name)) {
+          const refused = await (HOME_WRITES.has(name) ? mayChangeHome : mayChangeMoney)(TOOLS[name], m.params?.arguments || {}, grant)
+          if (refused) return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: refused }] } }
+        }
+        // A Google change likewise, looser (integrations-google.md); its run is told whether the
+        // person said yes, and handed the bar for a confirmation Google asks for mid-call.
+        if (GOOGLE_WRITES.has(name)) {
+          const gate = await mayChangeGoogle(TOOLS[name], m.params?.arguments || {}, grant)
+          if (gate.refused) return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: gate.refused }] } }
+          const text = await TOOLS[name].run(m.params?.arguments || {}, grant, { approved: gate.approved, ask: (q, yes) => askPerson(grant, q, yes) })
+          return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: String(text) }] } }
+        }
+        // A Cloudflare plan runs on the person's words or yes, read once for the question and the run.
+        if (CLOUDFLARE_WRITES.has(name)) {
+          const gate = await mayChangeCloudflare(TOOLS[name], m.params?.arguments || {}, grant)
+          if (gate.refused) return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: gate.refused }] } }
+          const text = await TOOLS[name].run(m.params?.arguments || {}, grant, { plan: gate.plan })
+          return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: String(text) }] } }
+        }
+        // A Jenkins job plan likewise, but always asked (integrations-ci.md).
+        if (JOB_CHANGES.has(name)) {
+          const gate = await mayChangeJobs(TOOLS[name], m.params?.arguments || {}, grant)
+          if (gate.refused) return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: gate.refused }] } }
+          const text = await TOOLS[name].run(m.params?.arguments || {}, grant, { plan: gate.plan })
+          return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: String(text) }] } }
+        }
+        // google_call is handed the bar too: Google may want a read confirmed (integrations-google.md).
+        const text = await toolOf(name, grant.groups).run(m.params?.arguments || {}, grant, name === 'google_call' ? { ask: (q, yes) => askPerson(grant, q, yes) } : undefined)
         return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: String(text) }] } }
       } catch (err) {
         return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: `Error: ${String(err?.message || err)}` }], isError: true } }

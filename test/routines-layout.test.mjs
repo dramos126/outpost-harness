@@ -17,7 +17,7 @@ fs.mkdirSync(DATA, { recursive: true })
 after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
 mock.module('../server/notify/index.mjs', { namedExports: { notify: async () => ({ ok: true }) } })
-mock.module('../server/workspaces/catalogue.mjs', { namedExports: { CONFIG_DIR: CONFIG } })
+mock.module('../server/workspaces/catalogue.mjs', { namedExports: { CONFIG_DIR: CONFIG, setWalkVerdict: async () => true } })
 mock.module('../server/workspaces/index.mjs', {
   namedExports: {
     createWorkspace: async () => ({ id: 'w1' }),

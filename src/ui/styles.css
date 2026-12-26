@@ -75,6 +75,14 @@
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, 'Segoe UI', Helvetica, Arial, sans-serif;
   --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
   --side-w: 300px;
+  /* The service logos on Settings › Integrations, in their brands' colours: no preset changes
+     them, and nothing else is drawn in one. GitHub's and Hosts' take the title's --text. */
+  --logo-claude: #d97757;
+  --logo-jenkins: #d24939;
+  --logo-homeassistant: #18bcf2;
+  --logo-monarch: #ff692d;
+  --logo-google: #4285f4;
+  --logo-cloudflare: #f38020;
 }
 
 /* Paper, the light preset. "Follow system" is the page choosing graphite or paper
@@ -567,6 +575,31 @@ a {
   transform: translateX(calc(100% + 2px));
 }
 
+/* A third tab, Builds, where the lane has anything to say (builds.js). Three of them are too
+   narrow for a glyph and a word each until the sidebar is as wide as a phone's screen. */
+.side-tabs {
+  container-type: inline-size;
+}
+
+.side[data-builds] .side-tabs {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
+.side[data-builds] .side-tabs::before {
+  width: calc((100% - 8px) / 3);
+}
+
+.side[data-tab='builds'] .side-tabs::before {
+  transform: translateX(calc(200% + 4px));
+}
+
+@container (max-width: 339px) {
+  .side[data-builds] .side-tabs .tab > svg,
+  .side[data-builds] .side-tabs .tab > .glyph {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .side-tabs::before {
     transition: none;
@@ -633,6 +666,7 @@ a {
   height: 12px;
 }
 
+.side-tabs .tab[hidden],
 .side-tabs .n[hidden] {
   display: none;
 }
@@ -640,7 +674,11 @@ a {
 .side[data-tab='routines'] .found,
 .side[data-tab='routines'] .archived-link,
 .side[data-tab='routines'] .picking,
-.side[data-tab='routines'] #btn-bulk {
+.side[data-tab='routines'] #btn-bulk,
+.side[data-tab='builds'] .found,
+.side[data-tab='builds'] .archived-link,
+.side[data-tab='builds'] .picking,
+.side[data-tab='builds'] .side-tools {
   display: none;
 }
 
@@ -728,7 +766,8 @@ input:placeholder-shown + .clear-search {
 /* ── the chat list ─────────────────────────────────────────────────────────────────── */
 
 .chats,
-.routines {
+.routines,
+.builds {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -737,10 +776,12 @@ input:placeholder-shown + .clear-search {
 }
 
 .chats[hidden],
-.routines[hidden] {
+.routines[hidden],
+.builds[hidden] {
   display: none;
 }
 
+.builds .sec,
 .routines .sec,
 .chats .sec {
   padding: 12px 10px 4px;
@@ -757,6 +798,384 @@ input:placeholder-shown + .clear-search {
   text-align: center;
   color: var(--text2);
   font-size: 13px;
+}
+
+/* The Builds tab (builds.js): a chip a repo, a row a build, a note for what stops the lane. Its
+   classes are `lb-`: `.bnote` and `.build` are already the Files tree's and Workspace's. */
+.builds .nothing {
+  padding: 8px 10px;
+  color: var(--text2);
+  font-size: 13px;
+}
+
+/* The chips wrap and never scroll sideways, so no repo's marks are out of sight; the ⋯ keeps the
+   first line's end. Its menu hangs from the row, not the button, so it stays inside a narrow sidebar. */
+.lb-top {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 2px 8px;
+  border-bottom: 1px solid var(--sep);
+}
+
+.lb-chips {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+/* Chosen by an outline and weight, never a fill of `--text`: the status colours are made for the
+   sidebar, and on that fill each mark needed a dark patch under it that read as a hole in the chip. */
+.lb-chip[aria-pressed='true'] {
+  background: var(--fill-strong);
+  box-shadow: inset 0 0 0 1.5px var(--text);
+  font-weight: 600;
+}
+
+.lb-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lb-flag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.lb-flag i.mark,
+.lb-mk i.mark {
+  margin-top: 0;
+}
+
+.lb-mk i.mark.idle {
+  color: var(--text2);
+}
+
+.lb-dots {
+  flex: none;
+  margin-left: auto;
+}
+
+.lb-menu {
+  position: absolute;
+  top: calc(100% - 4px);
+  right: 0;
+  z-index: 20;
+  width: min(280px, 100%);
+  padding: 4px;
+  border: 1px solid var(--sep);
+  border-radius: 10px;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+
+.lb-menu-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 6px;
+}
+
+.lb-menu-row + .lb-menu-row {
+  border-top: 1px solid var(--sep);
+}
+
+.lb-menu-name .lb-sub {
+  font-weight: 400;
+}
+
+.lb-menu-name {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 90px;
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.lb-item {
+  border-bottom: 1px solid var(--sep);
+}
+
+/* Drawn inside the row, so the rows that need you line their marks up with the rest. */
+.lb-item.needs {
+  box-shadow: inset 3px 0 var(--orange);
+}
+
+.lb-item[aria-current='true'] {
+  border-radius: 10px;
+  background: var(--fill);
+}
+
+.lb-btn {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 8px 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lb-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lb-line i.mark {
+  margin-top: 0;
+}
+
+.lb-line .lb-title {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lb-btn[aria-expanded='true'] .lb-line:first-child {
+  align-items: flex-start;
+}
+
+.lb-btn[aria-expanded='true'] .lb-line .lb-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.lb-side {
+  flex: none;
+  color: var(--text2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Under the title, not under the mark. */
+.lb-under {
+  padding-left: 20px;
+  color: var(--text2);
+  font-size: 12px;
+}
+
+.lb-tag {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--fill);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lb-words {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* A build's five steps: past grey, the current one in the accent. The words beside them say which. */
+.lb-bars {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+}
+
+.lb-bars i {
+  width: 8px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--fill-strong);
+}
+
+.lb-bars i.past {
+  background: var(--grey);
+}
+
+.lb-bars i.now {
+  background: var(--accent);
+}
+
+.lb-open {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 8px 9px 30px;
+  overflow-wrap: anywhere;
+}
+
+/* The heading of Finished folds it. */
+.builds .sec.lb-fold {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* A stack: a line an issue, a list since their order is what it says. */
+.lb-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--sep);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.lb-title {
+  min-width: 0;
+  font-weight: 500;
+}
+
+.lb-sub,
+.lb-why {
+  color: var(--text2);
+  font-size: 12.5px;
+}
+
+.lb-why {
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.lb-why.cut {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.lb-more {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lb-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Narrower than a button's: a chat button and two links share one line of the sidebar. */
+.lb-acts a.btn {
+  padding-inline: 6px;
+  text-decoration: none;
+}
+
+.lb-acts .far {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.lb-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 10px;
+}
+
+.lb-stack {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lb-first {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.lb-note {
+  margin: 4px 2px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.lb-note.warn {
+  background: color-mix(in srgb, var(--orange) 14%, transparent);
+  color: var(--orange-text);
+}
+
+.lb-note.bad {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+  color: var(--text);
+}
+
+.lb-err {
+  margin-top: 3px;
+  color: var(--text2);
+}
+
+@media (pointer: coarse) and (hover: none) {
+  .lb-acts .btn.sm,
+  .lb-more,
+  .lb-btn,
+  .lb-chip,
+  .lb-dots.btn.sm,
+  .builds .sec.lb-fold {
+    min-height: 44px;
+  }
+
+  .lb-dots.btn.sm {
+    min-width: 44px;
+  }
+
+  .builds .sec.lb-fold {
+    align-items: center;
+  }
 }
 
 .chat {
@@ -904,7 +1323,8 @@ input:placeholder-shown + .clear-search {
 
 /* Needs you: its own section at the top (chats.md), the heading and each row's edge in amber. */
 .chats .sec.needs,
-.routines .sec.needs {
+.routines .sec.needs,
+.builds .sec.needs {
   color: var(--orange-text);
 }
 
@@ -1235,7 +1655,8 @@ i.mark.done {
   margin-left: auto;
 }
 
-.chat .spin {
+.chat .spin,
+.builds .spin {
   width: 14px;
   height: 14px;
   margin-top: 3px;
@@ -4632,7 +5053,7 @@ button.path:focus-visible {
   color: var(--orange-text);
 }
 
-.convo .register dt .check {
+.convo .register .check {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -4649,8 +5070,33 @@ button.path:focus-visible {
    than the rule above and lost to it, so a question drew Yes / Always / Deny over its own
    options — three verbs that have nothing to do with what was asked. */
 .convo .ask .row[hidden],
-.convo .ask .opts[hidden] {
+.convo .ask .opts[hidden],
+.convo .ask .other[hidden] {
   display: none;
+}
+
+/* Under a question's rows: the person's own answer, and Skip. */
+.convo .ask .other {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.convo .ask .other input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid var(--sep);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.convo .ask .other .btn {
+  flex: none;
 }
 
 .convo .ask .btn {
@@ -5434,6 +5880,80 @@ button.path:focus-visible {
   font-weight: 700;
 }
 
+/* Integrations' own list takes the menu's place while that page is chosen. */
+.settings-view .set-int,
+.settings-view[data-page='integrations'] .set-menu {
+  display: none;
+}
+
+.settings-view[data-page='integrations'] .set-int {
+  display: flex;
+}
+
+.set-int .set-up {
+  align-self: flex-start;
+  flex: none;
+  margin-bottom: 6px;
+}
+
+.set-int .set-link {
+  flex: none;
+  gap: 10px;
+}
+
+/* *Providers*, in Integrations' list: where keys are read from, set apart from what chats use. */
+.set-int .set-head {
+  flex: none;
+  margin: 16px 12px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text3);
+}
+
+/* Whether each integration last worked, at its row's end. A span of its own with its own
+   attribute: the chat list's `.dot` and status classes mean other things. */
+.int-dot {
+  width: 9px;
+  height: 9px;
+  margin-left: auto;
+  border-radius: 50%;
+  flex: none;
+}
+
+.int-dot[data-health='connected'] {
+  background: var(--green);
+}
+
+.int-dot[data-health='failing'] {
+  background: var(--red);
+}
+
+.int-dot[data-health='unchecked'] {
+  background: var(--grey);
+}
+
+.int-dot[data-health='unconfigured'] {
+  box-shadow: inset 0 0 0 1.5px var(--grey);
+}
+
+/* A phone's row ends in a chevron, which would otherwise take half the space before the dot. */
+.set-int .int-dot:not([hidden]) + .chev {
+  margin-left: 0;
+}
+
+/* One section at a time, so its own title heads the page: no "Integrations" above it, and no
+   hairline left over from the hidden section before it. */
+.set-page[data-page='integrations'] > .set-title {
+  display: none;
+}
+
+.settings-view .set-page[data-page='integrations'] > .group {
+  border-top: 0;
+  padding-top: 0;
+}
+
 /* A page is sections divided by a hairline, not cards. Scoped to Settings on purpose: the
    bare `.group` below is the old card, and the Activity panel's groups are `.group` too —
    restyling the bare rule would have restyled them. */
@@ -5574,6 +6094,63 @@ button.path:focus-visible {
   color: var(--text2);
 }
 
+/* Settings › Integrations' titles, Hosts included: each is its screen's title, so it is large
+   and wears its service's logo, as its row in the list does. */
+.group h3.int-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 17px;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text);
+}
+
+.int-logo {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.int-logo-claude {
+  color: var(--logo-claude);
+}
+
+.int-logo-jenkins {
+  color: var(--logo-jenkins);
+}
+
+.int-logo-homeassistant {
+  color: var(--logo-homeassistant);
+}
+
+.int-logo-monarch {
+  color: var(--logo-monarch);
+}
+
+.int-logo-google {
+  color: var(--logo-google);
+}
+
+.int-logo-cloudflare {
+  color: var(--logo-cloudflare);
+}
+
+/* "Integrations › Jenkins" in a line of help (`linkIntegrations`): a button, drawn as a link
+   in the words around it. */
+.int-link {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.int-link:hover {
+  text-decoration: underline;
+}
+
 .group .lede {
   margin: 0 0 10px;
   font-size: 13px;
@@ -5603,6 +6180,62 @@ button.path:focus-visible {
 
 .int-sub > .why {
   margin: 0;
+}
+
+/* A Jenkins job and its level: what it is on the left, the choice on the right, and under both,
+   for one that waits, what is asked of the owner. */
+.lvl-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--sep);
+}
+
+.lvl-row > .select {
+  min-width: 90px;
+  max-width: none;
+}
+
+.lvl-row:last-child {
+  border-bottom: 0;
+}
+
+.lvl-job {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.lvl-job .why {
+  margin: 0;
+}
+
+.lvl-wait {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: var(--orange-text);
+  background: color-mix(in srgb, var(--orange) 14%, transparent);
+}
+
+.lvl-wait > span {
+  flex: 1 1 220px;
+}
+
+@media (max-width: 760px), (max-height: 500px) {
+  .lvl-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* The notify token, shown once: read off, copied, put away. */
@@ -5678,6 +6311,15 @@ button.path:focus-visible {
 
 .group .state[data-state='err'] {
   color: var(--red);
+}
+
+/* Plan limits: two boxes of one width, so their labels do not read as one line. */
+.plan-form .sub {
+  width: 160px;
+}
+
+.plan-form .state:not(:empty) {
+  margin-top: 8px;
 }
 
 .group .hook,
@@ -6593,8 +7235,15 @@ ul.missing li small {
   }
 
   .settings-view[data-set='menu'] .set-pages,
+  .settings-view[data-set='menu'] .set-int,
+  .settings-view[data-set='list'] .set-pages,
   .settings-view[data-set='page'] .set-nav {
     display: none;
+  }
+
+  /* Back from Integrations' list: its page is still the one underneath. */
+  .settings-view[data-set='menu'] .set-menu {
+    display: flex;
   }
 
   .set-nav {
@@ -6620,12 +7269,22 @@ ul.missing li small {
     display: inline;
   }
 
+  .set-int .set-up {
+    min-height: 44px;
+    margin-inline: 4px;
+  }
+
+  .set-int .set-head {
+    margin-inline: 16px;
+  }
+
   .set-pages {
     padding: 12px 16px 28px;
   }
 
   /* The screen's header carries the page's name on a phone; a second one under it repeats it. */
-  .set-title {
+  .set-title,
+  .group h3.int-title {
     display: none;
   }
 
@@ -7816,6 +8475,30 @@ ul.missing li small {
   user-select: all;
 }
 
+/* Settings → Memory: the profile and a topic's notes are prose, edited at length. */
+.group textarea.mem-text {
+  height: auto;
+  padding: 8px 12px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.mem-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mem-editor[hidden] {
+  display: none;
+}
+
+.mem-count {
+  font-size: 11.5px;
+  color: var(--text2);
+}
+
 .group textarea.input[hidden],
 .group .row[hidden] {
   display: none;
@@ -7842,6 +8525,31 @@ ul.missing li small {
 
 .howto li + li {
   margin-top: 6px;
+}
+
+/* The repo's standing, and under it what the Standard line measures. */
+.cat-std {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cat-std[hidden] {
+  display: none;
+}
+
+.cat-std .howto {
+  margin: 0;
+}
+
+/* A repo's standing quotes paths out of the repo, which must wrap on a phone. */
+.cat-std li {
+  overflow-wrap: anywhere;
+}
+
+.cat-std ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
 }
 
 .howto b {
@@ -7908,6 +8616,27 @@ ul.missing li small {
   flex: 1 1 280px;
 }
 
+/* Google's Workspace box, above its client's fields. */
+.int-form label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+/* A GitHub App's new key: the line saying where to make one, over the box to paste it in. */
+.app-key p {
+  margin: 8px 0;
+}
+
+.app-key textarea.input {
+  height: auto;
+  padding: 8px 12px;
+  resize: vertical;
+}
+
 /* A host's pasted private key, under its form; and the public half of a key made for it. */
 .env-form textarea.input {
   height: auto;
@@ -7926,6 +8655,57 @@ ul.missing li small {
 .group .row .sub .input {
   width: 100%;
   flex: none;
+}
+
+/* The *Provider* choice over a secret's box: the control keeps its own width, the project menu
+   is narrow beside the key's, and a phone wraps one under the other. */
+.group .provider-seg {
+  align-items: flex-start;
+  margin-top: 10px;
+}
+
+.group .provider-choice .row .sub {
+  flex: 0 1 180px;
+}
+
+.group .provider-choice .row .sub.grow {
+  flex: 1 1 280px;
+}
+
+.group .provider-choice .sub .select {
+  width: 100%;
+}
+
+.group .provider-choice .why {
+  margin: 6px 0 0;
+}
+
+/* Among a half's gapped children, an empty one would add a second gap. */
+.int-sub > .provider-choice:empty {
+  display: none;
+}
+
+@media (pointer: coarse) and (hover: none) {
+  .provider-seg .seg button {
+    height: 40px;
+  }
+}
+
+/* A provider's login: each label beside its box, the boxes in one column. */
+.group .provider-fields .sub {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.group .provider-fields .sub > span {
+  flex: none;
+  width: 96px;
+}
+
+.group .provider-fields .sub .input {
+  flex: 1;
+  min-width: 0;
 }
 
 .data-rows {
@@ -8024,6 +8804,44 @@ ul.missing li small {
 .found .hit {
   padding: 7px 10px;
   border-radius: 8px;
+}
+
+/* A found chat the list has: the row is the way to it, as a chat row is. */
+.found button.hit {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.found button.hit:hover {
+  background: var(--fill);
+}
+
+/* Its state and how many more of its messages matched; an archived one's Restore at the end. */
+.found .hit .m {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text3);
+}
+
+.found .hit .m .st {
+  font-weight: 600;
+  color: var(--text2);
+}
+
+.found .hit .m .btn {
+  margin-left: auto;
+}
+
+.found .hit.gone .t {
+  color: var(--text2);
 }
 
 .found .hit .t {
@@ -8137,6 +8955,57 @@ ul.missing li small {
   color: var(--text2);
 }
 
+/* The value's own cell, kept when a provider hides its box; and a secret's *Provider* choice,
+   under the whole row, with a line after it so it does not read as the next row's. */
+.var-rows .var-value {
+  display: flex;
+  min-width: 0;
+}
+
+.var-rows .var-value .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.var-rows .var-row .provider-choice {
+  grid-column: 1 / -1;
+}
+
+.var-rows .var-row .provider-choice:empty {
+  display: none;
+}
+
+.var-rows .var-row:has(.provider-choice:not(:empty)) {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--sep);
+}
+
+.var-rows .provider-choice .row {
+  margin-top: 8px;
+}
+
+/* A phone has no width for the five columns, and the choice under an overflowing row would run
+   off the screen with it: name, then value, then the boxes and remove. */
+@media (max-width: 760px), (max-height: 500px) {
+  .var-rows .var-row {
+    grid-template-columns: auto auto 1fr;
+  }
+
+  .var-rows .var-row > .input,
+  .var-rows .var-value {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .var-rows .var-value:has(> [hidden]) {
+    display: none;
+  }
+
+  .var-rows .var-row > .btn {
+    justify-self: end;
+  }
+}
+
 /* A dataset: its name and what the repo says of it, then where it comes from here. */
 .data-sets .dataset {
   display: flex;
@@ -8178,6 +9047,70 @@ ul.missing li small {
   border: 2px solid var(--fill-strong);
   border-top-color: var(--accent);
   animation: spin 900ms linear infinite;
+}
+
+/* An aside (`paintAsides`): asked beside the turn and answered outside it, so told apart from
+   both what you typed and what the session said — a dashed rail on a neutral fill, the question
+   first, the answer under it. */
+.convo .log .aside {
+  padding: 8px 12px;
+  border-left: 2px dashed var(--accent);
+  border-radius: 6px;
+  background: var(--fill);
+  word-break: break-word;
+}
+
+.convo .log .aside .when {
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--text3);
+}
+
+.convo .log .aside .q {
+  white-space: pre-wrap;
+  font-weight: 600;
+}
+
+.convo .log .aside .a {
+  margin-top: 6px;
+}
+
+.convo .log .aside .a.asking {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text3);
+}
+
+.convo .log .aside .a.err {
+  color: var(--red);
+}
+
+.convo .log .aside .spin {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--fill-strong);
+  border-top-color: var(--accent);
+  animation: spin 900ms linear infinite;
+}
+
+.convo .log .aside .foot {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text3);
+}
+
+/* Ask aside, beside Send while the chat works: words, not a circle like the composer's icons. */
+.convo .composer .btn.aside-btn {
+  width: auto;
+  padding: 0 12px;
+  border-radius: 19px;
+  font-size: 12.5px;
+}
+
+.convo .composer .btn.aside-btn[hidden] {
+  display: none;
 }
 
 .convo .msg.partial .when::after {

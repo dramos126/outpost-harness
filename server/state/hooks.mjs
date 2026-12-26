@@ -58,6 +58,8 @@ const MAX_STEPS = 99999
 /**
  * Also `tool` (`{ sessionId, cwd, tool, input }`) on each `PreToolUse`, and `toolDone`
  * (`{ sessionId, cwd, tools }`) when calls finish, whether they worked or not (`batchTools`).
+ * And `turn` (`{ sessionId, failure }`) when a turn ends: `failure` '' for a `Stop`, else the
+ * `StopFailure` kind.
  *
  * Fires `event` with `{ sessionId, status }` on every write to the store. The push channel
  * (`server/events.mjs`) listens, so a page learns a session moved the moment the session says
@@ -631,6 +633,8 @@ export async function recordHookEvent(event) {
   store.set(sessionId, rec)
   scheduleFlush()
   hookEvents.emit('event', { sessionId, status: rec.status })
+  if (event.hook_event_name === 'Stop') hookEvents.emit('turn', { sessionId, failure: '' })
+  else if (event.hook_event_name === 'StopFailure') hookEvents.emit('turn', { sessionId, failure: rec.failure.kind })
   // Calls finished, for whatever re-checks what they may have changed (unpushed.mjs). A failure
   // too: a `git commit` whose hook failed can still have left files changed.
   const kind = event.hook_event_name

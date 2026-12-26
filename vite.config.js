@@ -1,18 +1,20 @@
 import { execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import path from 'node:path'
 import { defineConfig } from 'vite'
 import { apiMiddleware } from './server/api.mjs'
 import { BIND_HOST, PORT, TOKEN, assertSafeBind, accessUrl, passwordAuthEnabled, setupRequired } from './server/auth.mjs'
 
 assertSafeBind()
 
-/** Serves /api from inside the Vite dev server, so `npm run dev` is the whole game. */
+/** Serves /api from inside the Vite dev server, so `yarn dev` runs the page and the API in one process. */
 const api = () => ({
   name: 'outpost-api',
   configureServer(server) {
     server.middlewares.use((req, res, next) => (req.url?.startsWith('/api/') || req.url === '/mcp' ? apiMiddleware(req, res, next) : next()))
 
     // Vite prints its own Local/Network lines, and neither carries the token — so following
-    // them lands on a dashboard that 401s and looks broken. `npm run serve` already prints
+    // them lands on a dashboard that 401s and looks broken. `yarn serve` already prints
     // the working link; the dev server is the one people actually start, so it has to too.
     server.httpServer?.once('listening', () => {
       // Setup mode counts: its link is the only way to set the first password, and a dev
@@ -58,13 +60,32 @@ const build = () => ({
   },
 })
 
+/** A path with its links followed, as far as it exists: a fresh box has no data folder yet. */
+const followed = (p) => {
+  try {
+    return realpathSync(p)
+  } catch {
+    return path.dirname(p) === p ? p : path.join(followed(path.dirname(p)), path.basename(p))
+  }
+}
+/**
+ * Outpost's data folder, by the server's own rule, as patterns Vite refuses to serve (api.md).
+ * Vite answers for any file in the checkout with no login, and the default folder is in it: every
+ * chat's tool token and the index of every chat's text. Glob characters in the path are escaped.
+ * One that holds the checkout itself is left out, since that would refuse the page.
+ */
+const DATA = path.resolve(process.env.OUTPOST_DATA || path.join(import.meta.dirname, 'data'))
+const DATA_DENIED = [DATA, followed(DATA)]
+  .filter((dir) => !import.meta.dirname.startsWith(dir + path.sep))
+  .map((dir) => `${dir.replace(/[\\*?[\]{}()!@+|]/g, '\\$&')}/**`)
+
 export default defineConfig(({ command }) => ({
   plugins: [api(), build()],
   define: { __OUTPOST_BUILD__: JSON.stringify(command === 'build' ? BUILD : ''), __OUTPOST_COMMIT__: JSON.stringify(command === 'build' ? COMMIT : '') },
   server: {
-    // PORT and OUTPOST_HOST let a second copy run alongside the first, and let the VM serve
-    // the LAN. Both are read in `server/auth.mjs`, which is also what refuses to bind wide
-    // without a token.
+    // PORT and OUTPOST_HOST let a second copy run alongside the first, and let other
+    // devices on the network reach this one. Both are read in `server/auth.mjs`, which is also
+    // what refuses to bind wide without a token.
     port: PORT,
     // Two things the defaults get wrong for us, both because hooks post to a *hardcoded*
     // address, which makes it part of the contract rather than a convenience:
@@ -77,6 +98,8 @@ export default defineConfig(({ command }) => ({
     //     dead, with nothing on screen to say why.
     host: BIND_HOST,
     strictPort: true,
+    // A list here replaces Vite's own, so its four are said again.
+    fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', ...DATA_DENIED] },
   },
   build: { target: 'esnext' },
 }))

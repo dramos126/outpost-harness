@@ -4,8 +4,8 @@
  * the session would rewrite its whole context at full price, or cannot be done at all.
  *
  * One `claude -p` on Haiku, run as chat naming runs it (titles.mjs): no tools, no MCP servers, no
- * hooks or CLAUDE.md, nothing written to disk, signed in as chats are. It reads what Outpost can
- * read without the session — the tail of the conversation, prompts and answers only, and each
+ * hooks, settings or CLAUDE.md, nothing written to disk, signed in as chats are. It reads what
+ * Outpost can read without the session — the tail of the conversation, prompts and answers only, and each
  * checkout's commits since its base and uncommitted changes — so it is a reconstruction, and the
  * card and the confirm say so. A few thousand tokens on the smallest model, against a rewrite of
  * hundreds of thousands on the chat's own.
@@ -13,7 +13,7 @@
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { readTranscript } from '../scan.mjs'
-import { CLAUDE_BIN, claudeEnv } from '../claude-auth.mjs'
+import { CLAUDE_BIN, HOST_RUN, claudeEnv } from '../claude-auth.mjs'
 import { git as gitJs } from '../workspaces/git.mjs'
 
 /** `git(args, { cwd })`: typed loosely, since tsc reads the JavaScript's options from its `{}` default. */
@@ -93,7 +93,7 @@ export async function writeFallback(thread: any, signal?: AbortSignal): Promise<
 }
 
 function runCli(input: string, signal?: AbortSignal): Promise<string> {
-  const args = ['-p', '--safe-mode', '--strict-mcp-config', '--no-session-persistence', '--permission-prompts', 'none', '--model', 'haiku', '--output-format', 'json', '--system-prompt', SYSTEM, '--tools', '']
+  const args = [...HOST_RUN, '--model', 'haiku', '--output-format', 'json', '--system-prompt', SYSTEM]
   return claudeEnv().then(
     (auth: Record<string, string>) =>
       new Promise((resolve, reject) => {
@@ -120,6 +120,8 @@ function runCli(input: string, signal?: AbortSignal): Promise<string> {
           if (out.trim()) resolve(out)
           else reject(new Error(err.trim().split('\n').slice(-1)[0] || `the CLI exited ${code}`))
         })
+        // A CLI that dies before it reads: `close` says why, and an unheard EPIPE would end the server.
+        child.stdin.on('error', () => {})
         child.stdin.end(input)
       })
   )

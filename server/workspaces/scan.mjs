@@ -6,7 +6,90 @@
  * the repo's: an unknown repo's scripts run only as setup, once the owner has said yes.
  *
  * A suggestion, shown on a card for the owner to confirm or edit in Settings › Repos.
+ *
+ * `detectStandard` is the other reading: where the repo stands against the repo standard.
  */
+import path from 'node:path'
+import { checkRepo, CONFIG_PATH, readConfig } from '../standard/index.mjs'
+import { normalise } from '../standard/config.mjs'
+import { blocked } from '../standard/rules/ruleset.mjs'
+
+/** A rule's findings shown on the repo page before the rest are only counted. */
+const SHOWN = 20
+
+/**
+ * Where a tree stands against the repo standard (checks.md, *The standard's checker*).
+ * `list()` answers `git ls-tree -r -z` of it, `show(path)` a blob's text or null; `facts` is
+ * what no tree holds (the recipe's `allow`, the walk test's verdict). `changed(walk, paths)`
+ * answers whether any of them changed since the version walked (undefined when it cannot say),
+ * asked when there is a verdict. `required()` answers what GitHub alone knows; a tree with no
+ * config asks it only with `bare`, to say that a required status blocks it (`blocked`). `failing` is every rule that keeps the repo from a level, those
+ * above what it claims too; `warnings` and `unavailable` (rules the repo's GitHub plan cannot
+ * meet), each present only when there is one, are what is said but keeps it from nothing. A tree that cannot be checked answers `error` rather than throwing: a standing
+ * is never worth a failed scan. `detail` adds each rule's level and findings, for the repo
+ * page, the first `shown` of each.
+ */
+export async function detectStandard(list, show, facts = {}, { detail = false, shown = SHOWN, changed, required, bare = true } = {}) {
+  const none = { level: 0, claimed: 0, failing: [], waived: [], unknown: [] }
+  try {
+    const tree = new Map(
+      (await list())
+        .split('\0')
+        .filter(Boolean)
+        .map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.slice(0, 6)])
+    )
+    // Each file is asked of git once, however many rules read it.
+    const asked = new Map()
+    const blob = (file) => {
+      if (!asked.has(file)) asked.set(file, show(file))
+      return asked.get(file)
+    }
+    // A symlink's blob is where it points. Followed within the tree, as the working-tree reader
+    // does, or a linked CLAUDE.md would measure as the few bytes of its target's name.
+    // A submodule (160000) has no text here, and asking git for it would read as a fault.
+    const held = (file) => tree.has(file) && tree.get(file) !== '160000'
+    const read = async (file) => {
+      if (tree.get(file) !== '120000') return held(file) ? blob(file) : null
+      const target = path.posix.join(path.posix.dirname(file), (await blob(file)) ?? '')
+      return held(target) && tree.get(target) !== '120000' ? blob(target) : null
+    }
+    const config = await readConfig(read)
+    // Listed but not read, by a git that failed or a link that leads out, is not a repo without one.
+    if (!config && tree.has(CONFIG_PATH)) throw new Error(`${CONFIG_PATH} could not be read`)
+    if (!config) {
+      const stuck = bare && blocked((await required?.()) || {})
+      return { ...none, configured: false, ...(stuck && { failing: [{ rule: 'ruleset', count: 1, ...(detail && { level: 3, findings: [stuck] }) }] }) }
+    }
+    let changedSinceWalk
+    if (facts.walk && changed) {
+      // A linked map changes where it points, not at the link.
+      const link = tree.get('CLAUDE.md') === '120000' ? [path.posix.join('.', (await blob('CLAUDE.md')) ?? '')] : []
+      const map = await changed(facts.walk, ['CLAUDE.md', ...link])
+      const docs = await changed(facts.walk, [normalise(config).docs])
+      if (map !== undefined && docs !== undefined) changedSinceWalk = { map, docs }
+    }
+    const { level, claimed, results } = await checkRepo('', { files: [...tree.keys()], read, config, facts: { ...facts, ...(await required?.()), changedSinceWalk } })
+    const ids = (test) => results.filter(test).map((r) => r.rule)
+    const said = (r) => ({
+      rule: r.rule,
+      count: r.findings.length,
+      ...(detail && { level: r.level, findings: r.findings.slice(0, shown).map((f) => (f.line ? `${f.text} (line ${f.line})` : f.text)) }),
+    })
+    const warnings = results.filter((r) => r.warn && !r.waived).map(said)
+    const unavailable = ids((r) => r.unavailable && !r.waived)
+    return {
+      level,
+      claimed,
+      failing: results.filter((r) => !r.ok && !r.waived && !r.unknown).map(said),
+      waived: ids((r) => r.waived),
+      unknown: ids((r) => r.unknown && !r.waived),
+      ...(warnings.length && { warnings }),
+      ...(unavailable.length && { unavailable }),
+    }
+  } catch (err) {
+    return { ...none, error: String(err?.message || err) }
+  }
+}
 
 const parseJson = (text) => {
   try {

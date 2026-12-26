@@ -65,7 +65,7 @@ test('New routine makes a chat with no repos, marked defines, its lead held for 
 
 test('routine_create from a defining chat links the two; another save from it does not move the link', async () => {
   const { workspaceId } = await startDefining()
-  const r = await saveRoutine({ name: 'Trades', triggers: [{ cron: '15 16 * * 1-5', tz: 'America/New_York' }], prompt: 'check' }, { by: { workspaceId } })
+  const r = await saveRoutine({ name: 'Orders', triggers: [{ cron: '0 9 * * 1-5', tz: 'America/New_York' }], prompt: 'check' }, { by: { workspaceId } })
   assert.equal(manifest(workspaceId).defines.routineId, r.id)
   const second = await saveRoutine({ name: 'Other', prompt: 'p' }, { by: { workspaceId } })
   assert.equal(manifest(workspaceId).defines.routineId, r.id)
@@ -79,7 +79,7 @@ test('routine_create from a defining chat links the two; another save from it do
 })
 
 test('Change… answers the chat that defines the routine, else makes one linked to it with its definition as data', async () => {
-  const r = (await listRoutines()).find((x) => x.name === 'Trades')
+  const r = (await listRoutines()).find((x) => x.name === 'Orders')
   const again = await startDefining({ routineId: r.id })
   assert.deepEqual(again, { workspaceId: r.definedBy, created: false })
 
@@ -106,7 +106,7 @@ test('a definition cannot close the reminder it rides in', async () => {
 })
 
 test('deleting a routine deletes its defining chat; one the delete refuses is kept, as a draft', async () => {
-  const r = (await listRoutines()).find((x) => x.name === 'Trades')
+  const r = (await listRoutines()).find((x) => x.name === 'Orders')
   const res = await deleteRoutine(r.id)
   assert.deepEqual(res.chats, [{ workspaceId: r.definedBy, deleted: true }])
   assert.ok(!fs.existsSync(path.join(tmp, 'workspaces', r.definedBy)))
@@ -148,7 +148,7 @@ test('finished: every trigger a one-shot, each fired', async () => {
 test('the roster names each defining chat and lists the unsaved ones as drafts', () => {
   const { stampDefining } = routines
   const threads = [
-    { id: 't1', title: 'Trades check', workspace: { id: 'w1' }, defines: { routineId: null }, ask: { kind: 'question', head: 'Which days?' }, lastActivityAt: 9 },
+    { id: 't1', title: 'Orders check', workspace: { id: 'w1' }, defines: { routineId: null }, ask: { kind: 'question', head: 'Which days?' }, lastActivityAt: 9 },
     { id: 't2', title: 'x', workspace: { id: 'w2' }, defines: { routineId: 'aaaa0001' } },
     { id: 't3', title: 'gone', workspace: { id: 'w3' }, defines: { routineId: 'dead0000' } },
     { id: 't4', title: 'archived draft', workspace: { id: 'w4' }, defines: { routineId: null }, archived: true },
@@ -167,7 +167,7 @@ test('the roster names each defining chat and lists the unsaved ones as drafts',
   assert.deepEqual(workspaces[1].defines, { routineId: 'aaaa0001', name: 'Docs nightly' })
   assert.equal(workspaces[4].defines, undefined)
   assert.deepEqual(drafts, [
-    { workspaceId: 'w1', threadId: 't1', title: 'Trades check', status: 'ready', error: '', ask: { kind: 'question', head: 'Which days?' }, createdAt: 1, lastActivityAt: 9 },
+    { workspaceId: 'w1', threadId: 't1', title: 'Orders check', status: 'ready', error: '', ask: { kind: 'question', head: 'Which days?' }, createdAt: 1, lastActivityAt: 9 },
     { workspaceId: 'w3', threadId: 't3', title: 'gone', status: 'ready', error: '', ask: null, createdAt: 3, lastActivityAt: 3 },
     { workspaceId: 'w6', threadId: null, title: 'New routine', status: 'preparing', error: '', ask: null, createdAt: 6, lastActivityAt: 6 },
   ])

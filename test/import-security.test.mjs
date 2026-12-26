@@ -159,3 +159,51 @@ test('a routine’s layout is saved apart from it, read with it, exported and im
   assert.equal((await api('PUT', `/api/routines/${id}/layout`, { layout: null })).json.layout, null)
   assert.equal((await read()).layout, null)
 })
+
+test('the plan limits are whole percents, a bad or missing one the default, and travel with an export', async () => {
+  const read = async () => (await api('GET', '/api/plan-limits')).json.limits
+  const save = async (body) => (await api('PUT', '/api/plan-limits', body)).json.limits
+  assert.deepEqual(await read(), { fiveHour: 70, weekly: 80, maxRuns: 2 })
+  assert.deepEqual(await save({ fiveHour: 1, weekly: 100, maxRuns: 3 }), { fiveHour: 1, weekly: 100, maxRuns: 3 })
+  assert.equal((await save({ fiveHour: 1, weekly: 100 })).maxRuns, 3, 'a page from before it was there')
+  for (const bad of [0, -1, 1.5, '4', true]) assert.equal((await save({ maxRuns: bad })).maxRuns, 2, `${bad}`)
+  for (const bad of [0, 101, -5, 70.5, '50', null, undefined, true]) assert.deepEqual(await save({ fiveHour: bad, weekly: 55 }), { fiveHour: 70, weekly: 55, maxRuns: 2 }, `${bad}`)
+
+  await save({ fiveHour: 40, weekly: 60, maxRuns: 4 })
+  const exp = (await api('GET', '/api/setup/export')).json
+  assert.deepEqual(exp.settings.lane.maxPercent, { fiveHour: 40, weekly: 60 })
+  await save({ maxRuns: 1 })
+  assert.equal((await api('POST', '/api/setup/import', exp)).json.ok, true)
+  assert.deepEqual(await read(), { fiveHour: 40, weekly: 60, maxRuns: 4 })
+  // On disk, so it is there after a restart.
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp, 'config', 'settings.json'), 'utf8')).lane.maxPercent, { fiveHour: 40, weekly: 60 })
+})
+
+// From the review: an import saved both Jenkins lists as they came, while every other route that
+// saves them refuses a folder (integrations-ci.md *Which jobs a chat may use*). A Jenkins is
+// faked on a local port; its job list has the folder `hostlab` and the job `hostlab/backup`.
+test('an import that adds a Jenkins folder to a repo’s lists is refused, and changes nothing', async () => {
+  const http = await import('node:http')
+  const jenkins = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({ jobs: [{ _class: 'com.cloudbees.hudson.plugins.folder.Folder', name: 'hostlab', jobs: [{ _class: 'org.jenkinsci.plugins.workflow.job.WorkflowJob', name: 'backup' }] }] }))
+  })
+  await new Promise((r) => jenkins.listen(0, '127.0.0.1', r))
+  try {
+    const put = await api('PUT', '/api/integrations', { which: 'jenkins', url: `http://127.0.0.1:${jenkins.address().port}`, user: 'outpost', token: 'jenkins-api-token-0123456789' })
+    assert.equal(put.json.ok, true, JSON.stringify(put.json))
+    const exp = (await api('GET', '/api/setup/export')).json
+    const before = exp.catalogue.repos.length
+    exp.catalogue.repos.push({ name: 'lab', url: 'https://example.invalid/lab.git', env: [], jenkinsFailureChats: ['hostlab'] })
+    const r = await api('POST', '/api/setup/import', exp)
+    assert.equal(r.status, 400)
+    assert.match(r.json.error, /^lab: hostlab is a Jenkins folder, not a job/)
+    assert.equal((await api('GET', '/api/setup/export')).json.catalogue.repos.length, before)
+    // A job in it is a job: the import goes through.
+    exp.catalogue.repos.at(-1).jenkinsFailureChats = ['hostlab/backup']
+    const ok = await api('POST', '/api/setup/import', exp)
+    assert.equal(ok.json.ok, true, JSON.stringify(ok.json))
+  } finally {
+    jenkins.close()
+  }
+})

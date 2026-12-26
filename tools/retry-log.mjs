@@ -1,10 +1,10 @@
 /**
  * Read back what the retry supervisor decided.
  *
- *   yarn retry:log                      # everything still on disk, oldest first
- *   yarn retry:log --tail 40            # the last 40 decisions
- *   yarn retry:log --session 468e77b2   # one session, by id or by any prefix of one
- *   yarn retry:log --json               # the raw lines, for piping somewhere
+ *   node tools/retry-log.mjs                      # everything still on disk, oldest first
+ *   node tools/retry-log.mjs --tail 40            # the last 40 decisions
+ *   node tools/retry-log.mjs --session 1a2b3c4d   # one session, by id or by any prefix of one
+ *   node tools/retry-log.mjs --json               # the raw lines, for piping somewhere
  *
  * The file is written by `server/state/retry-log.mjs`; this only renders it. Times are printed
  * local, because the question this answers is always "what was happening at half nine" and the

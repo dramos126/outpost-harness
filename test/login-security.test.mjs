@@ -1,6 +1,7 @@
 // Every password check goes through `verifyLoginAsync`, counted against the login limit before
 // it yields (auth.md): a right answer still gets in, a wrong one is counted, the eleventh is
 // refused, and a burst of parallel guesses cannot get more than ten checks between them.
+// Requests held open before their body are counted as they arrive, not as they finish.
 // Nothing here is imported statically: credentials.mjs fixes its file at import, and the
 // default is the owner's real `~/.outpost-auth.json`.
 import { test, after, before } from 'node:test'
@@ -102,6 +103,76 @@ test('a locked variable: the eleventh guess is refused, and parallel guesses get
   const statuses = burst.map((r) => r.status === 'rejected' && r.reason.status)
   assert.equal(statuses.filter((s) => s === 403).length, 10)
   assert.equal(statuses.filter((s) => s === 429).length, 15)
+})
+
+test('/api/secrets: a locked entry’s secret asks for the password, an unlocked one never does', async () => {
+  const { tokenValue } = await import('../server/secrets/index.mjs')
+  const { envSecretName } = await import('../server/workspaces/catalogue.mjs')
+  const call = (method, route, body) =>
+    fetch(`http://127.0.0.1:${port}${route}`, {
+      method,
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify(body),
+    })
+  const env = [
+    { name: 'API_KEY', value: 'first', secret: true, locked: true },
+    { name: 'OTHER_KEY', value: 'first', secret: true, locked: false },
+  ]
+  const saved = await call('PUT', '/api/catalogue', { name: 'app', url: 'https://example.invalid/owner/app.git', env })
+  assert.equal(saved.status, 200)
+  const { id } = (await saved.json()).repo
+  const locked = envSecretName(id, 'API_KEY')
+  const open = envSecretName(id, 'OTHER_KEY')
+
+  // No password, then a wrong one: 403, and the value is as it was.
+  for (const password of [undefined, 'wrong horse']) {
+    // The name is tried as typed too: POST lowercases it before saving.
+    for (const name of [locked, ` ${locked.toUpperCase()} `]) {
+      assert.equal((await call('POST', '/api/secrets', { action: 'token', name, value: 'second', password })).status, 403)
+    }
+    assert.equal((await call('DELETE', '/api/secrets', { name: locked, password })).status, 403)
+    assert.equal(await tokenValue(locked), 'first')
+  }
+
+  const password = 'correct horse'
+  assert.equal((await call('POST', '/api/secrets', { action: 'token', name: locked, value: 'second', password })).status, 200)
+  assert.equal(await tokenValue(locked), 'second')
+  assert.equal((await call('DELETE', '/api/secrets', { name: locked, password })).status, 200)
+  assert.equal(await tokenValue(locked), '')
+
+  assert.equal((await call('POST', '/api/secrets', { action: 'token', name: open, value: 'second' })).status, 200)
+  assert.equal(await tokenValue(open), 'second')
+  assert.equal((await call('DELETE', '/api/secrets', { name: open })).status, 200)
+  assert.equal(await tokenValue(open), '')
+})
+
+/**
+ * `count` requests that send their headers and hold their body back until each has been answered or
+ * a second has passed, then send it: the statuses. `from` is a loopback address of the test's own,
+ * so what is counted here is no other test's.
+ */
+async function heldOpen(count, from, route, body, headers = {}) {
+  const text = JSON.stringify(body)
+  const head = Object.entries({ Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json', 'Content-Length': text.length, Connection: 'close', ...headers })
+  const held = Array.from({ length: count }, () => {
+    const s = net.connect({ port, host: '127.0.0.1', localAddress: from })
+    let out = ''
+    s.on('data', (d) => (out += d))
+    s.on('error', () => {}) // one refused early is hung up on
+    s.write(`POST ${route} HTTP/1.1\r\n${head.map(([k, v]) => `${k}: ${v}`).join('\r\n')}\r\n\r\n`)
+    return { s, closed: new Promise((resolve) => s.on('close', resolve)), status: () => Number(out.split(' ')[1]) }
+  })
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  for (const { s } of held) if (!s.destroyed) s.write(text)
+  await Promise.all(held.map((h) => h.closed))
+  return held.map((h) => h.status())
+}
+const tally = (statuses) => Object.fromEntries([...new Set(statuses)].sort().map((s) => [s, statuses.filter((x) => x === s).length]))
+
+test('requests held open before their body get ten checks at most, at the login and the password change', async () => {
+  assert.deepEqual(tally(await heldOpen(15, '127.0.0.2', '/api/login', { user: 'owner', password: 'wrong' })), { 401: 10, 429: 5 })
+  const auth = { Authorization: `Bearer ${TOKEN}` }
+  assert.deepEqual(tally(await heldOpen(15, '127.0.0.3', '/api/account/password', { current: 'wrong', password: 'battery staple' }, auth)), { 403: 10, 429: 5 })
 })
 
 test('/api/account/password: a wrong current password is 403, the right one changes it', async () => {

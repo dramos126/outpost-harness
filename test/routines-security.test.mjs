@@ -120,6 +120,51 @@ test('a chat made to change a routine reads as where it is defined, whoever made
   defining.delete('wsB')
 })
 
+test('a routine reads Monarch only when its card said so, and turning it off is said too', async () => {
+  asked.length = 0
+  await call(tokenA, 'routine_create', { ...draft, name: 'budget', reads_monarch: true })
+  const r = (await listRoutines()).find((x) => x.name === 'budget')
+  assert.equal(r.readsMonarch, true)
+  assert.match(asked[0].card.mayDo, /Reads Monarch Money: every account and transaction, never a change/)
+  assert.match(JSON.stringify(await call(tokenA, 'routine_list', {})), /budget[^"]*reads Monarch/)
+
+  asked.length = 0
+  await call(tokenA, 'routine_update', { id: r.id, reads_monarch: false })
+  assert.deepEqual(asked[0].card.changes.find((c) => c.field === 'Monarch'), { field: 'Monarch', from: 'reads it', to: 'no access' })
+  assert.doesNotMatch(asked[0].card.mayDo, /Monarch/)
+  assert.equal('readsMonarch' in (await getRoutine(r.id)), false)
+
+  // A routine that never said reads nothing, and an update that does not name it keeps it.
+  asked.length = 0
+  await call(tokenA, 'routine_update', { id: r.id, reads_monarch: true })
+  await call(tokenA, 'routine_update', { id: r.id, prompt: 'check the budget' })
+  assert.equal(asked[1].card.changes.some((c) => c.field === 'Monarch'), false)
+  assert.equal((await getRoutine(r.id)).readsMonarch, true)
+  await deleteRoutine(r.id)
+})
+
+test('a routine lets its chat change Monarch only when its card said so, and turning it off is said too', async () => {
+  asked.length = 0
+  await call(tokenA, 'routine_create', { ...draft, name: 'budget fixes', reads_monarch: true, changes_monarch_in_chat: true })
+  const r = (await listRoutines()).find((x) => x.name === 'budget fixes')
+  assert.equal(r.changesMonarchInChat, true)
+  assert.match(asked[0].card.mayDo, /Reads Monarch Money: every account and transaction\. Once a run needs you, its chat may read and change Monarch Money, each change asked first; the run itself never changes it/)
+  assert.doesNotMatch(asked[0].card.mayDo, /never a change/)
+  assert.match(JSON.stringify(await call(tokenA, 'routine_list', {})), /budget fixes[^"]*reads Monarch · changes Monarch in its chat/)
+
+  asked.length = 0
+  await call(tokenA, 'routine_update', { id: r.id, changes_monarch_in_chat: false })
+  assert.deepEqual(asked[0].card.changes.find((c) => c.field === 'Monarch'), { field: 'Monarch', from: 'reads it; its chat changes it, each change asked', to: 'reads it' })
+  assert.match(asked[0].card.mayDo, /never a change$/)
+  assert.equal('changesMonarchInChat' in (await getRoutine(r.id)), false)
+
+  // An update that does not name it keeps it.
+  await call(tokenA, 'routine_update', { id: r.id, changes_monarch_in_chat: true })
+  await call(tokenA, 'routine_update', { id: r.id, prompt: 'check the budget' })
+  assert.equal((await getRoutine(r.id)).changesMonarchInChat, true)
+  await deleteRoutine(r.id)
+})
+
 test('a run nobody watches cannot make or change a routine, and nothing is asked', async () => {
   asked.length = 0
   const res = await call(tokenRun, 'routine_create', { ...draft, name: 'from a run' })

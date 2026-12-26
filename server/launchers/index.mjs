@@ -14,6 +14,7 @@
  * Outpost started simply has nothing here to answer for it, and the roster does not list it.
  */
 import * as structured from './structured.mjs'
+import { hookStates } from '../state/hooks.mjs'
 import { sessionIdOf } from '../scan.mjs'
 
 /**
@@ -206,12 +207,15 @@ const launcher = {
   })),
   // Not a control request (the CLI refuses `set_effort`): a restart in place with a settings
   // override keyed on the model the stream's init line names — the same conversation, a
-  // different effort from the next answer on.
+  // different effort from the next answer on. An `--effort` the session was launched with (the
+  // agent lane's) goes: beside the override it would be the older choice, and still there.
   setEffort: withRecord(async (rec, thread, effort) => {
+    // A record swept between the stream's hook lines and its init line has an id and no model.
+    if (!rec.model) await structured.learnSessionId(rec)
     const model = (await structured.latestForSession(rec.sessionId))?.model || rec.model || thread?.model || ''
     if (!model || !/^claude-/.test(model)) return { ok: false, error: 'Let the session speak once first, so its model is known' }
     const settings = JSON.stringify({ modelSettings: { [model]: { effortLevel: String(effort) } } })
-    const r = await structured.restart(rec, { extraArgs: ['--settings', settings] })
+    const r = await structured.restart(rec, { extraArgs: ['--settings', settings], dropArgs: ['--effort'] })
     return r.ok ? { ok: true, effort: String(effort) } : r
   }),
   runCommand: withRecord(async (rec, _t, command) => {
@@ -232,6 +236,32 @@ const launcher = {
     if (thread?.running) return { quiet: false, reason: 'It is working again' }
     return { quiet: true, reason: '' }
   }),
+}
+
+/**
+ * Outpost's word to a chat whose pull request it reviewed (lane-review.md): a session aging ended is
+ * brought back, as for a person's message, since a review can be hours after the chat fell quiet and
+ * nothing else would tell it. `gone` is a chat with no session to bring back.
+ */
+export async function wakeChat(workspaceId, text) {
+  const rec = await structured.latestForWorkspace(workspaceId)
+  if (!rec) return { ok: false, gone: true, error: 'no session in that chat' }
+  if (await structured.isAlive(rec)) return structured.sendPrompt(rec, text)
+  const up = await resumeOnce(rec)
+  return up.ok ? structured.sendPrompt(up.record, text) : up
+}
+
+/**
+ * Whether a chat's session is in the middle of a turn, for what waits until it is not (lane-review.md,
+ * *Merged by itself*): the hooks' word, and a running unit they say nothing of is taken for one. A chat
+ * with no session, or whose unit is gone, is in none. `stalled` counts: that turn is sent on again.
+ */
+export async function chatMidTurn(workspaceId) {
+  const rec = await structured.latestForWorkspace(workspaceId)
+  if (!rec || !(await structured.isAlive(rec))) return false
+  const id = await structured.learnSessionId(rec)
+  const hook = id ? (await hookStates()).get(id) : null
+  return !['done', 'idle', 'error'].includes(hook?.status)
 }
 
 export async function activeLauncher() {

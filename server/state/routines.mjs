@@ -22,11 +22,12 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { readJsonFile } from '../lib/fsutil.mjs'
-import { CONFIG_DIR } from '../workspaces/catalogue.mjs'
+import { CONFIG_DIR, setWalkVerdict } from '../workspaces/catalogue.mjs'
 import { DEFAULT_PERMISSION_MODE, createWorkspace, definingChats, linkDefiningChat, listWorkspaces, mainHeadOf, markWorkspace, pendingDeletesOf, promoteRun, runCommitsOf, workspaceFor } from '../workspaces/index.mjs'
 import { describeCron, matchesBetween, nextMatches, parseCron, validTimezone } from './cron.mjs'
 import { notify } from '../notify/index.mjs'
-import { callData, callTokens, forgetCallToken, normaliseCall } from './triggers.mjs'
+import { callData, callTokens, fenced, forgetCallToken, normaliseCall } from './triggers.mjs'
+import { walkReport } from './walk-report.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DATA_DIR = process.env.OUTPOST_DATA || path.join(here, '..', '..', 'data')
@@ -47,6 +48,10 @@ const RUNS_KEPT = 30
 const NO_SESSION_MS = 15 * 60 * 1000
 /** A run whose session sat this quiet, asking nothing, has finished its turn. */
 const QUIET_MS = 5 * 60 * 1000
+/** How long the restart supervisor (retry.mjs) has to take up a stall, which its own pass does within a minute. */
+const TAKEN_UP_MS = 10 * 60 * 1000
+/** How long after a restart was sent the session may still read as stalled. */
+const RESTARTING_MS = 2 * 60 * 1000
 /** One tool input in the execution log, at most: a `Write` of a whole file is not an audit line. */
 const INPUT_FIELD_CHARS = 1000
 const INPUT_CHARS = 4000
@@ -55,12 +60,25 @@ export const OUTCOMES = Object.freeze(['nothing', 'done', 'needs-you'])
 const STEP_STATUSES = new Set(['started', 'done', 'failed', 'skipped'])
 const END_TARGETS = new Set(OUTCOMES.map((o) => `end:${o}`))
 const ID = /^[a-f0-9]{8}$/
+/**
+ * The walk job's runs (walks.mjs, routines.md *The walk test*) are kept and settled with the
+ * routines' under this id, which no routine is given: nothing that lists routines reads it.
+ */
+export const WALK_ID = '00000000'
+/** The agent lane's runs likewise (lane-build.mjs, lane.md). */
+export const LANE_ID = '00000001'
 
 let roster = null
+let walkKept = async () => {}
+let alive = async () => true
+/** When this server started: a walk older than it may have been cut off by the restart. */
+let bootAt = Date.now()
 let lastReply = async () => ''
 let discordSentSince = () => false
 let tokensOf = async () => null
 let endSession = async () => {}
+/** How a lane run's ending is taken, and what is told once one is settled (lane-build.mjs). */
+let lane = { judge: async () => ({ outcome: 'needs-you', promote: true }), settled: () => {} }
 let deleteChat = async () => ({ ok: false, error: 'Chats cannot be deleted from here' })
 let timer = null
 let ticking = false
@@ -77,10 +95,16 @@ let migrating = null
  * run posted to Discord itself through `sentSince`, what a run's session spent through
  * `tokens`, and the launcher's kill through `end`, for a run that ended with nothing for the
  * person; and a workspace's delete through `deleteChat`, never forced, for a deleted routine's
- * defining chat.
+ * defining chat. For the walk job: `walkKept` measures a repo again once its verdict is kept,
+ * `alive` says whether a thread's session still runs, and `bootAt` is when this server started.
+ * `lane` is the agent lane's `{ judge(run, ending), settled(run) }`.
  */
-export function configureRoutines({ roster: fn, lastReply: reply, discordSentSince: sentSince, tokensOf: tokens, endSession: end, deleteChat: del }) {
+export function configureRoutines({ roster: fn, lastReply: reply, discordSentSince: sentSince, tokensOf: tokens, endSession: end, deleteChat: del, walkKept: kept, alive: isAlive, bootAt: boot, lane: laneHooks }) {
+  if (laneHooks) lane = laneHooks
   if (del) deleteChat = del
+  if (kept) walkKept = kept
+  if (isAlive) alive = isAlive
+  if (boot) bootAt = boot
   roster = fn
   if (reply) lastReply = reply
   if (sentSince) discordSentSince = sentSince
@@ -164,6 +188,10 @@ export function normalise(raw) {
       : []
   const calls = triggers.filter((t) => t.kind === 'call').map((t) => t.name)
   if (new Set(calls).size !== calls.length) throw new Error('Two call triggers have the same name')
+  const repos = (Array.isArray(raw?.repos) ? raw.repos : []).map((r) => ({ id: str(r?.id), base: str(r?.base) })).filter((r) => r.id)
+  // Refused, not dropped: a file that still says it was held read-only, and loaded without the
+  // field it would run its walk prompt with every tool a routine has.
+  if (raw?.walkTest) throw new Error('"walkTest" is no longer a routine option: Outpost runs the walk test itself. Delete the routine, or remove the field to run it as an ordinary one')
   return {
     id,
     name,
@@ -172,9 +200,17 @@ export function normalise(raw) {
     gate: normaliseGate(raw?.gate),
     prompt: str(raw?.prompt),
     steps: normaliseSteps(raw?.steps, name),
-    repos: (Array.isArray(raw?.repos) ? raw.repos : []).map((r) => ({ id: str(r?.id), base: str(r?.base) })).filter((r) => r.id),
+    repos,
     model: str(raw?.model),
     permissionMode: str(raw?.permissionMode) || 'dontAsk',
+    // Only when false, so a routine that never said keeps its file's shape (workspaces `runOf`).
+    ...(raw?.writeData === false ? { writeData: false } : {}),
+    // Only when true: its runs may change Home Assistant without asking (integrations-homeassistant.md).
+    ...(raw?.changesHome === true ? { changesHome: true } : {}),
+    // Only when true: its runs may read Monarch, never change it (integrations-monarch.md).
+    ...(raw?.readsMonarch === true ? { readsMonarch: true } : {}),
+    // Only when true: a run promoted to a chat may change Monarch, each change asked (integrations-monarch.md).
+    ...(raw?.changesMonarchInChat === true ? { changesMonarchInChat: true } : {}),
     graceMinutes: Number(raw?.graceMinutes) || DEFAULT_GRACE_MIN,
     createdAt: Number(raw?.createdAt) || Date.now(),
     createdBy: madeBy(raw?.createdBy),
@@ -203,17 +239,22 @@ export function nextOf(r, done = {}, from = Date.now()) {
   return out.sort((a, b) => a - b).slice(0, 3)
 }
 
+/** How long an empty `next` is kept: a cron with no start inside its year can gain one as the year moves. */
+const EMPTY_NEXT_MS = 60 * 60 * 1000
+
 /**
- * `nextOf` once a minute per routine: a cron walks minute by minute to its next match, which for
- * a monthly one is tens of thousands of steps, and the roster asks on every push.
+ * `nextOf`, worked out again only when the routine changes or its first start comes due: until
+ * then the answer cannot change, and the roster asks on every push. Keyed by the minute until
+ * 2026-12, the first scan of each minute worked out every routine again, and the six on the
+ * server cost the event loop four seconds a minute (bugs-fixed.md).
  */
 const nextCache = new Map()
-function nextCached(r, done = {}) {
-  const key = JSON.stringify([r.enabled, r.triggers, done, Math.floor(Date.now() / 60000)])
+export function nextCached(r, done = {}, now = Date.now()) {
+  const key = JSON.stringify([r.enabled, r.triggers, done])
   const hit = nextCache.get(r.id)
-  if (hit?.key === key) return hit.next
-  const next = nextOf(r, done)
-  nextCache.set(r.id, { key, next })
+  if (hit?.key === key && now < hit.until) return hit.next
+  const next = nextOf(r, done, now)
+  nextCache.set(r.id, { key, next, until: next.length ? next[0] : now + EMPTY_NEXT_MS })
   return next
 }
 
@@ -231,7 +272,7 @@ async function writeAtomic(file, text, mode) {
 }
 
 /** One line per decision, at the moment of the decision. Swallowed failures, like every log here. */
-function logDecision(event, fields = {}) {
+export function logDecision(event, fields = {}) {
   const line = JSON.stringify({ at: new Date().toISOString(), event, ...fields }) + '\n'
   writing = writing.then(() => fsp.mkdir(DATA_DIR, { recursive: true }).then(() => fsp.appendFile(LOG_FILE, line))).catch(() => {})
 }
@@ -682,13 +723,6 @@ export async function withLayouts(routines) {
 
 // ── defining chats ────────────────────────────────────────────────────────────────────
 
-/** Text in a fence longer than any backtick run inside it, as a call's data is (triggers.mjs). */
-function fenced(text) {
-  const longest = Math.max(2, ...(text.match(/`+/g) || []).map((m) => m.length))
-  const fence = '`'.repeat(longest + 1)
-  return `${fence}json\n${text}\n${fence}`
-}
-
 /** JSON with every `<` escaped, so nothing the person wrote can close the reminder it rides in. */
 const inert = (v, space) => JSON.stringify(v, null, space).replace(/</g, '\\u003c')
 
@@ -901,9 +935,10 @@ export async function checkGate(routine, runs, threads, workspaces) {
  * chat list, its prompt followed by `routineEnding`. `snapshot` is the roster the tick read;
  * Run now reads one of its own.
  */
-async function startRun(routine, st, { reason, slotAt, by = 'trigger', skipGate = false, snapshot, call = null }) {
+async function startRun(routine, st, { reason, slotAt, by = 'trigger', skipGate = false, snapshot, call = null, extra = {} }) {
   const at = Date.now()
-  const run = { runId: randomBytes(4).toString('hex'), at, slotAt: slotAt || at, by, ...(skipGate ? { skipGate: true } : {}), ...(call ? { call: call.name } : {}), outcome: 'running', reason, steps: [] }
+  // `walk` is the repo a walk is of; only the walk job's routine carries `walkTest`.
+  const run = { runId: randomBytes(4).toString('hex'), at, slotAt: slotAt || at, by, ...(skipGate ? { skipGate: true } : {}), ...(call ? { call: call.name } : {}), ...(routine.walkTest ? { walk: routine.repos[0].id } : {}), ...extra, outcome: 'running', reason, steps: [] }
   // What a call carried is in the log as a tool's input is: cut, for auditing who asked for what.
   logRunEvent(routine.id, run.runId, 'started', { by, reason, slotAt: run.slotAt, ...(call ? { call: call.name, carried: capInput(call.body ?? null) } : {}) })
   if (routine.gate) {
@@ -925,12 +960,13 @@ async function startRun(routine, st, { reason, slotAt, by = 'trigger', skipGate 
   try {
     const m = await createWorkspace(
       {
-        name: `${routine.name} · ${label}`,
+        name: `${routine.title || routine.name} · ${label}`,
         repos: routine.repos,
-        prompt: [routine.prompt, call ? callData(call.name, call.body) : '', routineEnding(routine)].filter(Boolean).join('\n\n---\n\n'),
+        prompt: [routine.prompt, call ? callData(call.name, call.body) : '', routine.ending ?? routineEnding(routine)].filter(Boolean).join('\n\n---\n\n'),
         model: routine.model,
+        ...(routine.effort ? { effort: routine.effort } : {}),
         permissionMode: routine.permissionMode,
-        routine: { id: routine.id, name: routine.name, runId: run.runId },
+        routine: { id: routine.id, name: routine.name, runId: run.runId, ...(routine.writeData === false || routine.walkTest ? { writeData: false } : {}), ...(routine.changesHome ? { changesHome: true } : {}), ...(routine.readsMonarch ? { readsMonarch: true } : {}), ...(routine.changesMonarchInChat ? { changesMonarchInChat: true } : {}), ...(routine.walkTest ? { walkTest: true } : {}), ...(routine.lane ? { lane: true } : {}), ...(routine.review ? { review: true } : {}) },
       },
       { permissionMode: 'dontAsk' }
     )
@@ -945,7 +981,9 @@ async function startRun(routine, st, { reason, slotAt, by = 'trigger', skipGate 
     await persistRuns(routine.id)
     logDecision('failed', { routine: routine.id, name: routine.name, run: run.runId, error: run.text, reason })
     logRunEvent(routine.id, run.runId, 'ended', { outcome: 'failed', text: run.text })
-    notify({ event: 'routine-failed', label: routine.name, error: run.text })
+    // The lane tells of its own endings, on the issue too (lane-build.mjs). A walk's is told to
+    // nobody (routines.md, *The walk test*).
+    if (!routine.lane && !routine.walkTest) notify({ event: 'routine-failed', label: routine.name, error: run.text })
     return run
   }
 }
@@ -999,6 +1037,72 @@ export async function runByCall(name, body) {
   }
 }
 
+/** The walk still going, or null: there is one at a time. */
+export async function runningWalk() {
+  const st = await loadState()
+  return Object.values(st.runs).flat().find((r) => r.walk && r.outcome === 'running') || null
+}
+
+/** The walk job's run a claim started, as kept, or null: known even if Outpost died before the job was told of it. */
+export const walkRun = async (claim) => (await loadState()).runs[WALK_ID]?.find((r) => r.claim === claim) || null
+
+/**
+ * Start the walk job's run of `repo`: a routine run in all but the routine, so it is hidden,
+ * settled and aged as one is, and never made a chat (`settleRuns`). `commit` is the version it
+ * walks, `message` and `ending` its first message, `model` what it runs on, `asked` what its
+ * report is read against (walk-report.mjs) and `claim` the job's name for it. The caller keeps
+ * walks one at a time.
+ */
+export async function startWalkRun(repo, { commit, message, ending, model, reason, by, claim, asked }) {
+  const routine = { id: WALK_ID, name: 'Walk test', title: `Walk test · ${repo.name}`, repos: [{ id: repo.id, base: '', commit }], triggers: [], gate: null, steps: [], prompt: message, ending, model, permissionMode: 'dontAsk', walkTest: true }
+  return startRun(routine, await loadState(), { reason, by, extra: { commit, job: true, claim, asked } })
+}
+
+/**
+ * Start the agent lane's build run (lane.md), as a walk is started: a routine run in all but the
+ * routine. `record` is what this run may touch, kept on the run in the data dir and never read off
+ * the workspace's manifest, which the run can write: `{ claim, repo, url, issue, kind, base,
+ * branch, pr, gap, walkFix, under, stack }`, the last two of one in a stack (lane-review.md). A `branch` given is one GitHub has already, and the run goes on from it;
+ * a `review` (lane-review.md) is on none, at the commit `sha` it reviews, since the branch is the builds'.
+ */
+export async function startLaneRun(repo, { title, message, data, ending, model, effort, reason, record }) {
+  const review = record.kind === 'review'
+  const routine = { id: LANE_ID, name: 'Build issues', title, repos: [{ id: repo.id, base: record.base, ...(review ? { commit: record.sha } : { branch: record.branch }) }], review, triggers: [], gate: null, steps: [], prompt: [message, data].join('\n\n---\n\n'), ending, model, effort, permissionMode: 'dontAsk', lane: true, writeData: false }
+  return startRun(routine, await loadState(), { reason, by: 'job', extra: { job: true, lane: record } })
+}
+
+/** The lane's runs, oldest first. */
+export const laneRuns = async () => (await loadState()).runs[LANE_ID] || []
+
+/** The lane run still under way in a workspace, or a throw: what every tool of a lane run asks first. */
+export async function laneRunOf(workspaceId) {
+  const run = (await laneRuns()).find((r) => r.workspaceId === workspaceId)
+  if (!run) throw new Error('This chat is not a build run')
+  if (run.outcome !== 'running' || run.stop) throw new Error('This run has already ended')
+  return run
+}
+
+/** Keep `fields` on a lane run's record, on disk before it answers: what a run may do is decided on it. */
+export async function noteLaneRun(run, fields) {
+  Object.assign(run.lane, fields)
+  await persistRuns(LANE_ID)
+}
+
+/**
+ * Stop a lane run: settled as failed with `text`, its chat promoted, by the runner's next pass,
+ * which is asked for now. One still preparing is stopped as soon as it is ready. False when no
+ * such run is going. `takeOver` is the owner's press (lane.md): a review is made a chat too, and no
+ * later stop writes over it.
+ */
+export async function stopLaneRun(runId, text, { takeOver = false } = {}) {
+  const run = (await laneRuns()).find((r) => r.runId === runId && r.outcome === 'running')
+  if (!run) return false
+  if (!run.stop?.takeOver) run.stop = { text, at: Date.now(), ...(takeOver ? { takeOver } : {}) }
+  await persistRuns(LANE_ID)
+  await tick()
+  return true
+}
+
 /** The run a workspace is, with its routine's id, or null. */
 async function runFor(workspaceId) {
   const st = await loadState()
@@ -1046,7 +1150,8 @@ export async function stepRun(workspaceId, { step, status }) {
 
 /**
  * `routine_end`: how the run says it ended. Kept on the run and acted on when its turn ends
- * (`settleRuns`); a second call replaces the first.
+ * (`settleRuns`); a second call replaces the first. A walk's report that does not read is refused
+ * while the walk is still there to write it again: a slip in its JSON would cost a whole walk.
  */
 export async function endRun(workspaceId, { outcome, text }) {
   const found = await runFor(workspaceId)
@@ -1056,6 +1161,7 @@ export async function endRun(workspaceId, { outcome, text }) {
   if (!OUTCOMES.includes(outcome)) throw new Error('outcome is nothing, done or needs-you')
   const said = str(text)
   if (!said && outcome !== 'nothing') throw new Error(`"${outcome}" needs a text: ${outcome === 'done' ? 'what you changed' : 'the question or problem'}`)
+  if (run.asked && !walkReport({ outcome, text: said }, run.asked)) throw new Error("Not recorded: text must be only the JSON asked for, one entry for every task, id the one it was given or its area's name, reads a whole number, hit true or false")
   run.ending = { outcome, text: said, at: Date.now() }
   await persistRuns(routineId)
   return { run }
@@ -1078,10 +1184,48 @@ export async function noteRunTool({ cwd, tool, input }) {
 }
 
 /**
+ * Keep a walk test's verdict on its repo, where the standard's L3 reads it: the walk job's, once a
+ * miss has been walked again (walks.mjs). `at` is when the walk started, not when it ended: a
+ * CLAUDE.md change that lands while it walks was not walked. Throws when it could not be written.
+ */
+export async function keepWalkVerdict(repo, { verdict, at, commit }) {
+  const fields = { repo: repo.id, verdict }
+  if (!(await setWalkVerdict(repo.id, { verdict, at, commit }, repo))) return logDecision('walk-error', { ...fields, error: 'No such repo in the catalogue' })
+  logDecision('walk', fields)
+  // So the level on the repo's entry is this verdict's without anyone rescanning.
+  await Promise.resolve(walkKept(repo.id)).catch((err) => logDecision('walk-error', { ...fields, error: String(err?.message || err) }))
+}
+
+/**
+ * Whether a walk that ended with no report was cut off by Outpost restarting, which the walk job
+ * walks once more (walks.mjs): it began before this server did, and was never sent its prompt or
+ * its session is gone. A session outlives a restart, so one still up was not cut off.
+ */
+async function cutOff(run, ws, thread) {
+  if (!run.walk || run.at >= bootAt) return false
+  if (!ws.promptSentAt) return true
+  return Boolean(thread) && !(await alive(thread).catch(() => true))
+}
+
+/**
+ * Whether a session stopped by a plan limit or an outage is still to be restarted (retry.mjs), by its
+ * failure and not its status, which any later event moves. Only a lane run is held for it: the lane
+ * would else mark an issue stuck for a limit that lifts in an hour, with its work half done.
+ */
+function awaitsRestart(thread, now) {
+  const { failure, retry } = thread
+  if (thread.running || failure?.class !== 'transient') return false
+  // Not seen by the supervisor yet, or seen only as the stall before this one.
+  if (!retry || retry.at < failure.at) return now - failure.at < TAKEN_UP_MS
+  return now - retry.lastAttemptAt < RESTARTING_MS || (!retry.exhausted && retry.nextAt > 0)
+}
+
+/**
  * Settle the runs that were started: a session whose turn ended, a preparation that failed, a
  * workspace that never got a session. Each is written once. `nothing` and `done` stay hidden;
  * everything else is promoted to a chat — a run that could not say what happened is the one
- * most worth a look. Exported for its test.
+ * most worth a look. A walk's run is the exception: hidden and told to nobody however it ended.
+ * Exported for its test.
  */
 export async function settleRuns(st, routines, workspaces, threads) {
   const now = Date.now()
@@ -1089,6 +1233,9 @@ export async function settleRuns(st, routines, workspaces, threads) {
     let changed = false
     for (const run of runs) {
       if (run.outcome !== 'running') continue
+      // A lane run's ending is told by the lane, with its issue and what it left. A walk's verdict
+      // blocks nothing, so it calls nobody: how it ended is in its log.
+      const tell = (event) => (run.lane || run.walk ? undefined : notify(event))
       const ws = workspaces.find((w) => w.id === run.workspaceId)
       const routine = routines.find((r) => r.id === routineId) || { id: routineId, name: ws?.routine?.name || routineId }
       const settle = async (outcome, { reason = '', text = '', promote = false, thread = null } = {}) => {
@@ -1105,11 +1252,16 @@ export async function settleRuns(st, routines, workspaces, threads) {
         }
         logRunEvent(routineId, run.runId, 'ended', { outcome, ...(text ? { text } : {}), ...(reason ? { reason } : {}), ...(run.tokens ? { tokens: run.tokens } : {}) })
         logDecision('ended', { routine: routineId, run: run.runId, workspace: run.workspaceId || '', outcome, ...(reason ? { reason } : {}) })
+        // Whether it becomes a chat: what the ending asks, never for a walk, and for a review only
+        // when the lane says so (lane-review.md) or the owner took it over: what it had to say is on
+        // the pull request.
+        const chat = promote && !run.walk && (run.lane?.kind !== 'review' || Boolean(run.stop?.takeOver))
         if (ws?.routine) {
           // Promoted, it is watched from here on: the person's next message resumes it out of
           // `dontAsk` (`promoteRun`, routines.md).
-          if (promote) {
-            const promoted = await promoteRun(ws.id, { outcome, endedAt: now }).catch(() => null)
+          if (chat) {
+            // A walk's chat has no routine to read its question off, so it carries the line itself.
+            const promoted = await promoteRun(ws.id, { outcome, endedAt: now, ...(run.job && text ? { said: text.split('\n')[0].slice(0, 200) } : {}) }).catch(() => null)
             logRunEvent(routineId, run.runId, 'promoted', { reason: reason || outcome, ...(promoted ? { mode: promoted.mode } : {}) })
             logDecision('promoted', { routine: routineId, run: run.runId, workspace: ws.id, reason: reason || outcome, ...(promoted ? { mode: promoted.mode } : {}) })
           } else await markWorkspace(ws.id, { routine: { ...ws.routine, outcome, endedAt: now } }).catch(() => {})
@@ -1118,8 +1270,12 @@ export async function settleRuns(st, routines, workspaces, threads) {
         // container is not up for hours holding memory nobody will use. The workspace still
         // waits its day (aging.md). A schedule's run from before routines is a visible chat,
         // aged like one.
-        if (!promote && thread && !run.legacy && ws?.routine) {
+        if (!chat && thread && !run.legacy && ws?.routine) {
           await endSession(thread).catch((err) => logDecision('end-error', { routine: routineId, run: run.runId, workspace: ws.id, error: String(err?.message || err) }))
+        }
+        if (run.lane) {
+          await persistRuns(routineId)
+          lane.settled(run)
         }
       }
       if (!ws) {
@@ -1127,17 +1283,40 @@ export async function settleRuns(st, routines, workspaces, threads) {
         continue
       }
       if (ws.status === 'failed') {
+        // A restart ended its preparation (workspaces `load`): the walk job walks such a run once more.
+        if ((run.walk || run.lane) && ws.cutOff) run.cutOff = true
         await settle('failed', { reason: 'preparation', text: ws.error, promote: true })
-        notify({ event: 'routine-failed', label: routine.name, error: ws.error })
+        tell({ event: 'routine-failed', label: routine.name, error: ws.error })
         continue
       }
       const thread = threads.find((t) => t.workspace?.id === ws.id)
+      if (run.stop && ws.status !== 'preparing') {
+        await settle('failed', { reason: 'stopped', text: run.stop.text, promote: true, thread })
+        continue
+      }
       if (!thread) {
         if (ws.status === 'ready' && now - (ws.launch?.at || run.at) > NO_SESSION_MS) {
+          if (await cutOff(run, ws)) run.cutOff = true
           await settle('failed', { reason: 'no-session', text: 'The session never reported in', promote: true })
-          notify({ event: 'routine-failed', label: routine.name, error: 'The session never reported in' })
+          tell({ event: 'routine-failed', label: routine.name, error: 'The session never reported in' })
         }
         continue
+      }
+      if (run.lane) {
+        if (awaitsRestart(thread, now)) {
+          if (!run.waitingSince) {
+            changed = true
+            run.waitingSince = now
+            logDecision('waiting', { routine: routineId, run: run.runId, why: thread.failure.label || '' })
+          }
+          continue
+        }
+        // The time it waited is not time it worked: the lane stops a run by its hours (lane-build.mjs).
+        if (run.waitingSince) {
+          changed = true
+          run.waited = (run.waited || 0) + now - run.waitingSince
+          delete run.waitingSince
+        }
       }
       if (thread.running) continue
       // A command or agent it left running in the background (hooks.md `backgroundTasks`) is
@@ -1147,8 +1326,10 @@ export async function settleRuns(st, routines, workspaces, threads) {
       if (thread.backgroundTasks?.length && !run.ending && !thread.hasError && !thread.stalled) continue
       if (thread.hasError || thread.stalled) {
         const reason = thread.stalled ? 'stalled' : 'error'
+        // Asked before the settle, which ends the run's session.
+        if (await cutOff(run, ws, thread)) run.cutOff = true
         await settle('failed', { reason, text: thread.failure?.label || '', promote: true, thread })
-        notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'failed', reason })
+        tell({ event: 'routine-ended', label: routine.name, thread, outcome: 'failed', reason })
         continue
       }
       const ended = thread.done || thread.turnEndedAt || (now - (thread.lastActivityAt || 0) > QUIET_MS && !thread.unread)
@@ -1162,12 +1343,37 @@ export async function settleRuns(st, routines, workspaces, threads) {
         if (!discordSentSince(ws.id, run.at)) notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'done', summary: run.text || '' })
         continue
       }
-      const ending = run.ending
+      let ending = run.ending
       if (!ending) {
+        if (await cutOff(run, ws, thread)) run.cutOff = true
         const text = (await reply()).slice(0, 3500)
+        // Stopped or taken over while that was read: the next pass settles it as that.
+        if (run.stop) continue
         await settle('needs-you', { reason: 'no-ending', text, promote: true, thread })
-        notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'needs-you', summary: text || 'It stopped without saying how it ended.' })
+        tell({ event: 'routine-ended', label: routine.name, thread, outcome: 'needs-you', summary: text || 'It stopped without saying how it ended.' })
         continue
+      }
+      if (run.lane) {
+        // Unread, what it left is not known to be whole, so it is the owner's to look at.
+        const took = await lane.judge(run, ending).catch((err) => ((logDecision('lane-error', { run: run.runId, error: String(err?.message || err) }), { outcome: 'needs-you', promote: true, reason: 'unread' })))
+        // The owner's Stop or Take over came while it was judged, and goes before what the run said.
+        if (run.stop) continue
+        Object.assign(run.lane, { ...(took.verdict ? { verdict: took.verdict } : {}), ...(took.because ? { because: took.because } : {}) })
+        await settle(took.outcome, { reason: took.reason, text: ending.text, promote: took.promote, thread })
+        continue
+      }
+      // A walk's report is kept on its run for the walk job, which alone decides the verdict: a miss
+      // is walked again first. One with a miss ends `needs-you` whatever outcome it named, and so
+      // does one that gave no report, with that said in its text.
+      let why = ''
+      if (run.walk) {
+        const report = walkReport(ending, run.asked)
+        if (report) run.report = report
+        else if (ending.outcome !== 'needs-you') {
+          why = 'no-verdict'
+          ending = { ...ending, text: ['It gave no walk-test verdict.', ending.text].filter(Boolean).join('\n\n') }
+        }
+        if (!report?.every((t) => t.hit)) ending = { ...ending, outcome: 'needs-you' }
       }
       // A publish during the run left files to remove from a dataset's source, which only the
       // person may say yes to (workspaces/index.mjs `publishForChat`): the run is a chat that
@@ -1181,11 +1387,12 @@ export async function settleRuns(st, routines, workspaces, threads) {
         notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'needs-you', summary: text })
         continue
       }
-      await settle(ending.outcome, { text: ending.text, promote: ending.outcome === 'needs-you', thread })
+      await settle(ending.outcome, { reason: why, text: ending.text, promote: ending.outcome === 'needs-you', thread })
       // A run that posted to Discord itself has said what it was for; the line would repeat it.
       // Nothing is told for `nothing`; a question always is.
-      if (ending.outcome === 'needs-you') notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'needs-you', summary: ending.text })
-      else if (ending.outcome === 'done' && !discordSentSince(ws.id, run.at)) notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'done', summary: ending.text })
+      if (ending.outcome === 'needs-you') tell({ event: 'routine-ended', label: routine.name, thread, outcome: 'needs-you', summary: ending.text })
+      // Nobody asked for the walk job's run, so its pass is told to nobody.
+      else if (ending.outcome === 'done' && !run.job && !discordSentSince(ws.id, run.at)) notify({ event: 'routine-ended', label: routine.name, thread, outcome: 'done', summary: ending.text })
     }
     if (changed && state === st) await persistRuns(routineId)
   }

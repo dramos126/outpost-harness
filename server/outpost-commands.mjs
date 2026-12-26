@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 
 /**
- * A fixed map, as `/api/context`'s is: the page names a command, never a file. `doc` is optional.
+ * A fixed map, as `/api/context`'s is: the page names a command, never a file. `doc` is optional,
+ * and a command whose text depends on the words after it gives both from `of(said)`.
  * `skill` is a folder copied to `<workspace>/<into>/skill` on every send, so an update reaches the
  * next run; `{dir}` in its lead is `<workspace>/<into>`, and it needs a workspace chat.
  */
@@ -38,7 +39,7 @@ const COMMANDS = {
 }
 
 /** A command's lead, for the token budget (tokens.ts): sent only when the person types it. */
-export const commandLead = (command) => COMMANDS[command]?.lead || ''
+export const commandLead = (command) => (COMMANDS[command]?.of?.('') ?? COMMANDS[command])?.lead || ''
 
 /** Whether a command copies a skill into the chat's workspace, so a chat without one cannot take it. */
 export const commandNeedsWorkspace = (command) => Boolean(Object.hasOwn(COMMANDS, command) && COMMANDS[command].skill)
@@ -51,7 +52,9 @@ export const commandNeedsWorkspace = (command) => Boolean(Object.hasOwn(COMMANDS
 export async function outpostCommandText(command, said, { workspaceDir = '' } = {}) {
   const c = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : null
   if (!c) return null
-  let lead = c.lead
+  const typed = String(said || `/${command}`).trim()
+  const sent = c.of?.(typed) ?? c
+  let { lead } = sent
   if (c.skill) {
     const dir = path.join(workspaceDir, c.into)
     // Replaced whole: a file dropped upstream must not linger from an earlier copy.
@@ -59,6 +62,6 @@ export async function outpostCommandText(command, said, { workspaceDir = '' } = 
     await fsp.cp(path.join(here, '..', c.skill), path.join(dir, 'skill'), { recursive: true })
     lead = lead.replaceAll('{dir}', dir)
   }
-  const doc = c.doc ? (await fsp.readFile(path.join(here, '..', c.doc), 'utf8')).trim() : ''
-  return `<system-reminder>${[lead, doc].filter(Boolean).join('\n\n')}</system-reminder>\n\n${String(said || `/${command}`).trim()}`
+  const doc = sent.doc ? (await fsp.readFile(path.join(here, '..', sent.doc), 'utf8')).trim() : ''
+  return `<system-reminder>${[lead, doc].filter(Boolean).join('\n\n')}</system-reminder>\n\n${typed}`
 }

@@ -9,6 +9,12 @@
 # read-only from the host at /usr/local/bin/claude, so a container runs the same CLI as every
 # other chat and an update is one install, not a rebuild per repo.
 #
+# rsync, which a dataset is copied and published with: without it the dataset tests fail in a
+# chat's own run of this repo's checks, and a real failure among them is easy to miss. gitleaks,
+# which the public export's scan runs (tools/export-public.mjs): without it that scan cannot run
+# in a chat. It is the project's release binary, the release .github/workflows/gitleaks.yml runs,
+# checked against the SHA-256 written here for each architecture; on any other the build fails.
+#
 # Chromium's system libraries, the ones Playwright's `install-deps chromium` names for bookworm,
 # plus a font: a chat that drives a headless browser (screenshots, end-to-end tests) otherwise
 # fails launching it with a missing libnss3 or libgbm, and cannot apt-get them itself without
@@ -18,8 +24,18 @@
 # and the old one is left for `podman image prune`.
 FROM docker.io/library/node:22-bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git curl ca-certificates python3 make g++ \
+ && apt-get install -y --no-install-recommends git curl ca-certificates python3 make g++ rsync \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3 \
     libdrm2 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 \
     libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation \
  && rm -rf /var/lib/apt/lists/*
+RUN case "$(dpkg --print-architecture)" in \
+      amd64) arch=x64 sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;; \
+      arm64) arch=arm64 sum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;; \
+      *) echo "No gitleaks checksum for $(dpkg --print-architecture): add it to the Containerfile" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL --retry 3 -o /tmp/gitleaks.tar.gz \
+    "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_$arch.tar.gz" \
+ && echo "$sum  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin --no-same-owner gitleaks \
+ && rm /tmp/gitleaks.tar.gz

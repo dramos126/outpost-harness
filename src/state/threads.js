@@ -86,7 +86,7 @@ export const definesOf = (thread) => (thread?.defines && typeof thread.defines =
 export const chatThreads = (threads) => threads.filter((t) => !definesOf(t))
 
 /** The composer's placeholder in a defining chat: a schedule sentence, so the first message reads as one. */
-export const DEFINING_PLACEHOLDER = "Every weekday at 4:15 PM ET, check the open pull requests and tell me if anything looks stuck"
+export const DEFINING_PLACEHOLDER = "Every weekday at 9:00 AM ET, check the open pull requests and tell me if anything looks stuck"
 
 /**
  * The routine a defining chat has just saved, from the thread as the last roster had it and as
@@ -189,4 +189,38 @@ export function matchesFilter(thread, filter) {
     .join(' ')
     .toLowerCase()
   return q.split(/\s+/).every((word) => hay.includes(word))
+}
+
+/**
+ * The index's hits for the search box (integrations.md *The index*), a chat's messages made one
+ * entry on the chat they were said in: one row per message drew ten identical rows for a chat
+ * that said the words ten times, and pushed every other chat out of the section. `chat` is that
+ * thread off the roster and `state` what can be done with it — `open`, `archived` (Restore), or
+ * `gone`: a transcript deleted, or a chat outside any workspace, which the index keeps
+ * (2026-10-02) and the roster never lists. A conversation the chat has since started fresh from
+ * (handoff.md) is found on the chat that carries it. Memory and doc hits pass through; the order
+ * is each entry's best hit's, which is the index's rank.
+ */
+export function foundEntries(hits, threads) {
+  const out = []
+  const byChat = new Map()
+  for (const hit of hits || []) {
+    if (hit.kind !== 'chat' && hit.kind !== 'answer') {
+      out.push({ hit, id: '', more: 0, chat: null, state: '' })
+      continue
+    }
+    // The transcript is `<session id>.jsonl`, and that id is the roster's (harnesses.md);
+    // the first record's sessionId stands in for a row indexed without its file.
+    const id = String(hit.ref?.file || '').replace(/\.jsonl$/, '') || String(hit.ref?.sessionId || '')
+    const seen = id && byChat.get(id)
+    if (seen) {
+      seen.more++
+      continue
+    }
+    const chat = (id && (threads.find((t) => t.id === id) || threads.find((t) => !t.archived && t.earlier?.some((e) => e.id === id)) || threads.find((t) => t.earlier?.some((e) => e.id === id)))) || null
+    const entry = { hit, id, more: 0, chat, state: !chat ? 'gone' : chat.archived ? 'archived' : 'open' }
+    if (id) byChat.set(id, entry)
+    out.push(entry)
+  }
+  return out
 }

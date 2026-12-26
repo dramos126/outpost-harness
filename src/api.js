@@ -50,6 +50,27 @@ try {
 }
 export const hasSetupToken = () => Boolean(setupToken)
 
+/**
+ * The `code` and `state` GitHub sends the browser back with after making one of Outpost's
+ * GitHub Apps (github-apps.mjs), or null. Taken out of the address at once: the code buys the
+ * app's private key, and history keeps addresses. Held in memory until the page has logged in.
+ */
+function claimAppReturn() {
+  try {
+    const url = new URL(location.href)
+    const state = url.searchParams.get('state') || ''
+    if (!state.startsWith('outpost-app-')) return null
+    const code = url.searchParams.get('code') || ''
+    url.searchParams.delete('code')
+    url.searchParams.delete('state')
+    history.replaceState(null, '', url.pathname + url.search + url.hash)
+    return code ? { code, state } : null
+  } catch {
+    return null
+  }
+}
+export const appReturn = claimAppReturn()
+
 /** Set the first password on a fresh box, and start using the session it mints. */
 export async function setupPassword(user, password) {
   const res = await fetch('/api/setup', {
@@ -98,7 +119,7 @@ async function req(url, options = {}) {
       unauthorizedFired = true
       onUnauthorized()
     }
-    throw new Error(body.error || 'This dashboard needs a token — open it with ?token=…')
+    throw Object.assign(new Error(body.error || 'This dashboard needs a token — open it with ?token=…'), { status: 401 })
   }
   // A refusal with a reason is an answer, not a failure: the page shows it and offers the
   // next step (delete anyway, push first). Everything else is thrown as before.
@@ -415,8 +436,15 @@ export const respondPrompt = (thread, answer, id = '') => post('/api/respond', {
 export const pickOption = (thread, option, expect, id = '') =>
   post('/api/respond', { harness: thread.harness, ref: thread.ref, option, expect, id })
 
+/** Answer a question the session asked in the person's own words, in place of its rows. */
+export const writeAnswer = (thread, text, id = '') => post('/api/respond', { harness: thread.harness, ref: thread.ref, text, id })
+
 /** Stop the current turn; with `all`, its subagents and background commands too. */
 export const interruptThread = (thread, { all = false } = {}) => post('/api/interrupt', { harness: thread.harness, ref: thread.ref, all })
+/** Ask the thread's session a question beside its turn, without interrupting it; answers `{ ok, aside, error }`, a sleeping session `refused`. */
+export const askAside = (thread, question) => post('/api/aside', { harness: thread.harness, ref: thread.ref, question })
+/** The thread's asides, oldest first. */
+export const fetchAsides = (thread) => post('/api/asides', { harness: thread.harness, ref: thread.ref })
 /** Stop one command the thread's session left running in the background (`backgroundTasks`). */
 export const stopBackgroundTask = (thread, taskId) => post('/api/task/stop', { harness: thread.harness, ref: thread.ref, taskId })
 
@@ -504,14 +532,33 @@ export const fetchHeldWork = (id) => req(`/api/workspaces/${id}/held`)
 export const deleteWorkspace = (id, force = false) =>
   req(`/api/workspaces/${id}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force }) })
 
+/**
+ * The person's memory (integrations.md): `{ profile: { text, version, custom, default, max },
+ * topics, limits }`. A save names the version it was made from (`base`).
+ */
+export const fetchMemory = () => req('/api/memory')
+
+export const saveProfile = ({ text, base, reset = false }) =>
+  req('/api/memory/profile', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, base, reset }) })
+
+export const fetchMemoryTopic = (name) => req(`/api/memory/topic?name=${encodeURIComponent(name)}`)
+
+export const saveMemoryTopic = ({ name, base, description, text }) =>
+  req('/api/memory/topic', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, base, description, text }) })
+
+export const deleteMemoryTopic = (name) => req(`/api/memory/topic?name=${encodeURIComponent(name)}`, { method: 'DELETE' })
+
 /** The secret store's public view: names, kinds, hints, public keys. Never a value. */
 export const fetchSecrets = () => req('/api/secrets')
 
-/** `action` is `generate` (an ssh key made on the server), `key` (a pasted one) or `token`. */
-export const addSecret = (action, name, value = '') => post('/api/secrets', { action, name, value })
+/**
+ * `action` is `generate` (an ssh key made on the server), `key` (a pasted one) or `token`.
+ * `password` is for a locked variable's secret, sent only once the server has asked (setup.md).
+ */
+export const addSecret = (action, name, value = '', password = undefined) => post('/api/secrets', { action, name, value, password })
 
-export const removeSecret = (name) =>
-  req('/api/secrets', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) })
+export const removeSecret = (name, password = undefined) =>
+  req('/api/secrets', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, password }) })
 
 export const fetchEnvironments = () => req('/api/environments')
 
@@ -579,6 +626,22 @@ export const fetchRoutineRunLog = (id, runId) => req(`/api/routines/${encodeURIC
 /** The runner's decision log: what came due, and what it decided. */
 export const fetchRoutineLog = () => req('/api/routines/log')
 
+/**
+ * The agent lane, the Builds tab (lane.md, *The page*): `{ ok, show, paused, running, needs, repos,
+ * recent }`. A refusal of one of its buttons comes back as `{ ok: false, error }`.
+ */
+export const fetchBuilds = () => req('/api/builds')
+/** One build run's chat, hidden or not: `{ ok, thread }`. */
+export const fetchBuildThread = (runId) => req(`/api/builds/thread?runId=${encodeURIComponent(runId)}`)
+export const stopBuildRun = (runId) => post('/api/builds/stop', { runId })
+export const takeOverBuildRun = (runId) => post('/api/builds/take-over', { runId })
+/** `repo` '' is every repo. */
+export const pauseBuilds = (repo, paused) =>
+  req('/api/builds/pause', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...(repo ? { repo } : {}), paused }) })
+export const checkRepoBuilds = (repo) => post('/api/builds/check', { repo })
+/** After a deploy stopped a repo's merging by itself. */
+export const resumeMerging = (repo) => post('/api/builds/resume-merging', { repo })
+
 /** Aging: the settings, what the workspaces and mirrors take on disk, and what is free. */
 /** `measure: false` answers the settings at once, without the seconds-long `du` (aging.md). */
 export const fetchAging = ({ measure = true } = {}) => req(measure ? '/api/aging' : '/api/aging?measure=0')
@@ -588,12 +651,21 @@ export const saveAging = (settings) =>
 
 /** Run the aging pass now, by hand. */
 export const runAgingNow = () => post('/api/aging/run', {})
+/** Chats aging deleted whose conversation is still on disk: `{ chats: [{ id, name, at, event }] }`. */
+export const fetchRestorable = () => req('/api/workspaces/restorable')
+export const restoreChat = (id) => post(`/api/workspaces/${id}/restore`, {})
 
 /** When the conversation header calls a context large: `{ warnTokens, warnShare, alertTokens, alertShare }`. */
 export const fetchContextLimits = () => req('/api/context-limits')
 
 export const saveContextLimits = (limits) =>
   req('/api/context-limits', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(limits) })
+
+/** The percents of the plan windows that what Outpost starts by itself waits at, and how many repos are built at once: `{ fiveHour, weekly, maxRuns }`. */
+export const fetchPlanLimits = () => req('/api/plan-limits')
+
+export const savePlanLimits = (limits) =>
+  req('/api/plan-limits', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(limits) })
 
 /** The page's look, `{ preset, accent, font, mono }` (ui.md); read back off the roster, never fetched. */
 export const saveAppearance = (appearance) =>
@@ -602,16 +674,26 @@ export const saveAppearance = (appearance) =>
 /** Ports scanned from a repo's mirror to pre-fill the Ports editor: `{ ports, scanned }`. */
 export const detectRepoPorts = (id) => req(`/api/catalogue/${encodeURIComponent(id)}/detect-ports`)
 
+/** Where a repo stands against the repo standard, off its mirror: `{ scanned, base, standard, walk }`. */
+export const fetchStandard = (id) => req(`/api/catalogue/${encodeURIComponent(id)}/standard`)
+
+/** Run check: `{ ok, walk }`, or refused with the reason while another walk runs. */
+export const walkRepo = (id) => req(`/api/catalogue/${encodeURIComponent(id)}/walk`, { method: 'POST' })
+
 /** The container fence: `{ mounts, network, bash, portFrom, portTo }` (launchers.md). */
 export const fetchContainers = () => req('/api/containers')
 
 export const saveContainers = (containers) =>
   req('/api/containers', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(containers) })
 
-/** Search everything Outpost knows: chats, memory, docs. `kinds` narrows; empty is all. */
-export const searchAll = (q, kinds = []) => req(`/api/search?q=${encodeURIComponent(q)}${kinds.length ? `&kinds=${kinds.join(',')}` : ''}`)
+/** Search everything Outpost knows: chats, memory, docs. `kinds` narrows; empty is all. `limit` hits, the server's 20 unless given (at most 100). */
+export const searchAll = (q, kinds = [], limit = 0) => req(`/api/search?q=${encodeURIComponent(q)}${kinds.length ? `&kinds=${kinds.join(',')}` : ''}${limit ? `&limit=${limit}` : ''}`)
 
 export const fetchIntegrations = () => req('/api/integrations')
+
+/** A provider's `{ projects }`, or with `project` its `{ keys: [{ path, key }] }`. Names only. */
+export const fetchProviderKeys = (provider, project = '') =>
+  req(`/api/providers/keys?provider=${encodeURIComponent(provider)}${project ? `&project=${encodeURIComponent(project)}` : ''}`)
 
 export const saveIntegrations = (integrations) =>
   req('/api/integrations', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(integrations) })
@@ -625,11 +707,37 @@ export const syncDataset = (id, dataset) => post('/api/catalogue/datasets/sync',
 /** Every Jenkins job, each marked `builds` when its builds check `url` out: `{ ok, jobs, error? }`. */
 export const fetchJenkinsJobs = (url) => req(`/api/jenkins/jobs?url=${encodeURIComponent(url || '')}`)
 
+/**
+ * Every Jenkins job with its level — whether a chat may start it: `{ ok, jobs, lost, error? }`, as
+ * saved. With `look`, what each job runs is read too, which takes longer.
+ */
+export const fetchJenkinsLevels = (look = false) => req(`/api/jenkins/levels${look ? '?look=1' : ''}`)
+
+/** One job's row, read now: `{ ok, row, error? }`. */
+export const fetchJenkinsLevel = (job) => req(`/api/jenkins/levels?job=${encodeURIComponent(job)}`)
+
+/**
+ * `{ job, level, print }` sets one, `{ job, decline: true, print }` declines, `{ found: true }` puts
+ * the lost-levels note away. Answers `{ ok, row }`, the job's row as it is then.
+ */
+export const saveJenkinsLevel = (body) =>
+  req('/api/jenkins/levels', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+
 /** Make Jenkins's notify token. The answer carries it this once, `{ token, integrations }`; nothing reads it again. */
 export const generateNotifyToken = () => post('/api/integrations/notify-token', {})
 
 /** `which` is `claude`, `github` or `jenkins`: a real call with the configured secret. */
 export const testIntegration = (which) => post('/api/integrations/test', { which })
+
+/**
+ * Outpost's GitHub Apps (github-apps.mjs): the form to post to GitHub for one, the return
+ * traded for it, its Test, and forgetting it here. GitHub sends the browser back to this page.
+ */
+export const startGithubApp = (app) => post('/api/integrations/github-app/manifest', { app, origin: location.origin })
+export const finishGithubApp = (back) => post('/api/integrations/github-app/convert', back)
+export const saveGithubAppKey = (app, key) => post('/api/integrations/github-app/key', { app, key })
+export const testGithubApp = (app) => post('/api/integrations/github-app/test', { app })
+export const removeGithubApp = (app) => post('/api/integrations/github-app/remove', { app })
 
 /** Claude's sign-in: `{ token }` (its kind read off its prefix) or `{ clear: true }`. Answers `{ integrations }`. */
 export const saveClaudeAuth = (body) =>
@@ -684,6 +792,13 @@ export async function streamShell(id, from, { onData, onExit, signal }) {
 export const startClaudeSignIn = () => post('/api/integrations/claude/signin', {})
 export const finishClaudeSignIn = (code) => post('/api/integrations/claude/signin/code', { code })
 
+/** Connect Monarch: start answers `{ ok, url }`, Monarch's approval page; the address it lands on finishes it, `{ ok, integrations }`. */
+export const startMonarchSignIn = () => post('/api/integrations/monarch/signin', {})
+export const finishMonarchSignIn = (code) => post('/api/integrations/monarch/signin/code', { code })
+/** Connect Google, the same shape, with the client the owner saved first. */
+export const startGoogleSignIn = () => post('/api/integrations/google/signin', {})
+export const finishGoogleSignIn = (code) => post('/api/integrations/google/signin/code', { code })
+
 /** What this machine has for chats and lacks: `{ claude, signIn, hooks, missing }` (machine.mjs). */
 export const fetchMachine = () => req('/api/machine')
 
@@ -699,8 +814,14 @@ export const rescanRepo = (repo) => post('/api/catalogue/rescan', { repo })
 /** The rescan card's Update: `{ id, setup?, ports?, envAdd?, jobsAdd? }`, the ticked changes. */
 export const applyRescan = (changes) => post('/api/catalogue/rescan/apply', changes)
 
-/** The `/registerRepo` card's Register: that entry saved to the catalogue, then added to the chat. */
-export const registerRepoToChat = (workspaceId, repo, said = '') => post(`/api/workspaces/${encodeURIComponent(workspaceId)}/register`, { repo, said })
+/**
+ * The `/registerRepo` card's Register: that entry saved to the catalogue, then added to the chat.
+ * `autoImplement` is the card's tick, the one thing that turns automatic building on here.
+ */
+export const registerRepoToChat = (workspaceId, repo, said = '', autoImplement = false) => post(`/api/workspaces/${encodeURIComponent(workspaceId)}/register`, { repo, said, autoImplement })
+
+/** What GitHub says of a clone URL: `{ visibility }`, as the scan answers it. */
+export const fetchVisibility = (url) => req(`/api/catalogue/visibility?url=${encodeURIComponent(url)}`)
 
 /** What "push" means for a chat's work unless its repo says otherwise: `{ push: { mode, custom? } }`. */
 export const fetchPushDefault = () => req('/api/push-default')
@@ -781,7 +902,7 @@ export const fetchHandoff = (thread) => post('/api/handoff/text', { harness: thr
  * Where a stall goes when nobody is looking at the page.
  *
  * `fetchNotify` never returns the webhook URL — only whether one is set, and its last six
- * characters so two can be told apart. That is deliberate: this page is reachable from every
+ * characters so two can be told apart, or where a provider keeps it — nor ntfy's access token. That is deliberate: this page is reachable from every
  * device on the LAN, and the URL is a credential that lets its holder post as you. It goes in
  * and never comes back out.
  */

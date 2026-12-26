@@ -1,10 +1,10 @@
 /**
  * A baseline of what Outpost's chats have spent in tokens, and what of it the harness caused.
  *
- *   yarn tokens:report            # every chat in an Outpost workspace on this machine
- *   yarn tokens:report --all      # every Claude Code session on this machine
- *   yarn tokens:report --top 20   # only the twenty costliest rows (totals still count all)
- *   yarn tokens:report --json     # one line per chat, then the totals and the overhead
+ *   node tools/token-report.mjs            # every chat in an Outpost workspace on this machine
+ *   node tools/token-report.mjs --all      # every Claude Code session on this machine
+ *   node tools/token-report.mjs --top 20   # only the twenty costliest rows (totals still count all)
+ *   node tools/token-report.mjs --json     # one line per chat, then the totals and the overhead
  *
  * Read off disk (server/tokens.ts, usage.md): nothing is asked of Anthropic and nothing is
  * written. Rows are ranked by `weighted` — tokens against one fresh input token at the ratios
@@ -110,7 +110,7 @@ console.log(
 // unit sets the first, so a report run by hand without it finds none and every Resume reads as
 // unknown — the owner's first run did exactly that.
 if (!process.env.OUTPOST_DATA && !(await allRecords().catch(() => [])).length) {
-  console.log(`  (no launcher records here: the running server keeps them in the OUTPOST_DATA its unit sets, deploy/outpost.service — try OUTPOST_DATA=~/.outpost/data yarn tokens:report)`)
+  console.log(`  (no launcher records here: the running server keeps them in the OUTPOST_DATA its unit sets, deploy/outpost.service — try OUTPOST_DATA=~/.outpost/data node tools/token-report.mjs)`)
 }
 console.log(`  cold requests             ${waste.cold}, ${count(waste.coldTokens)} tokens written again (${pct(waste.coldTokens, s.cacheWrite)} of all cache writes): ${waste.expired} after an idle hour, ${waste.modelSwitch} on a model switch, ${waste.invalidated} otherwise (a restart, most often)`)
 console.log(`  retries sent              ${waste.retries}`)

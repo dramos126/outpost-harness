@@ -455,6 +455,15 @@ async function holdFor(sessionId) {
 }
 
 /**
+ * A walk test's session, never supervised: its stall ends the walk (routines.md, *The walk
+ * test*), so there is nothing to restart, and no walk sends a message. One made a chat is a chat.
+ */
+async function isWalk(cwd) {
+  const routine = (await workspaceFor(cwd).catch(() => null))?.routine
+  return Boolean(routine?.walkTest && !routine.promoted)
+}
+
+/**
  * One pass. Cheap in the normal case: it reads the hook store, finds nothing stalled, and
  * stops — the roster scan and the quiet check only happen for a session actually due.
  */
@@ -502,6 +511,7 @@ export async function tick() {
       // automatically at…" message for a restart that could never happen, and a refusal in
       // the log every minute after. Only a session Outpost started is supervised.
       if (launcher.owns && !(await launcher.owns(sessionId))) continue
+      if (await isWalk(hook.cwd)) continue
       // The class decides this and nothing else. It is set once from the failure the API
       // reported and never moves; the status is a single field that any later event overwrites
       // while `failure` stands. Requiring `stalled` here read a rate limit sitting under a

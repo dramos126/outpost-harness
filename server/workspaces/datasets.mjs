@@ -30,8 +30,10 @@
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
+import { BASES, clonedMarker } from './store.mjs'
 import { ENV_NAME, listRepos } from './catalogue.mjs'
 import { defaultBranch, git, mirrorPath } from './git.mjs'
 import { environmentByName } from '../config.mjs'
@@ -70,6 +72,13 @@ const MANIFEST = '.outpost/data.json'
 const STALE_MS = 24 * 60 * 60 * 1000
 /** A copy over the LAN that takes longer than this is not going to finish. */
 const COPY_TIMEOUT_MS = 30 * 60 * 1000
+/**
+ * A listing moves names, not data: 19k files list in seconds. Under the copy's 30 minutes, a
+ * NAS that accepted the connection and stalled held a publish, and every publish queued behind
+ * it (`inTurn`), for half an hour. The ssh keep-alive (secrets `sshArgsFor`) ends a dead link
+ * sooner; this ends a live one that answers nothing.
+ */
+const LIST_TIMEOUT_MS = 5 * 60 * 1000
 const ACCESS = new Set(['read', 'write', 'snapshot'])
 
 const str = (v) => (typeof v === 'string' ? v.trim() : '')
@@ -157,6 +166,34 @@ async function sourceOf(repo, ds, source = '') {
   if (!env) throw new Error(`${ds.name} names a host "${s.host}" that is not under Integrations › Hosts`)
   return { env, path: s.path }
 }
+
+/**
+ * One publish, sync, removal or first copy per write dataset's source at a time, across every
+ * chat. Each lists the source, works out what to do from that listing, then acts, and the
+ * pull in between can take minutes: two at once act on listings already stale. A publish whose
+ * listing predated another chat's send of the same file had only rsync's `--update` between
+ * them, which chooses by time, so the later edit overwrote the other chat's change and neither
+ * was told (bugs-fixed.md, 2026-11-22). Keyed by where the files are (`sourceKey`), so two
+ * repos naming one folder share a turn. In the order asked; one that fails does not hold up the
+ * next. Only in this process: another machine writing the same folder is not covered.
+ */
+const turns = new Map()
+
+export function inTurn(key, fn) {
+  const before = turns.get(key) || Promise.resolve()
+  const mine = before.then(fn)
+  const settled = mine.then(
+    () => {},
+    () => {}
+  )
+  turns.set(key, settled)
+  settled.then(() => {
+    if (turns.get(key) === settled) turns.delete(key)
+  })
+  return mine
+}
+
+const sourceKey = (env, from) => `${env.name}\u0000${String(from).replace(/\/+$/, '')}`
 
 /** `rsync` arguments that go over the host's own ssh: its key, Outpost's known_hosts. */
 async function rsyncSsh(env) {
@@ -246,8 +283,12 @@ export function syncRead(repo, ds) {
  * exists is used, and said; each write dataset's own folder for this chat, seeded from the
  * source. Snapshots are on request only (`takeSnapshot`). A dataset with no source on this
  * machine is skipped with a note: the app falls back to its own default, as without Outpost.
+ * `write: false` (a routine that says it needs none) skips the write datasets: no folder, no
+ * variable, so a stray write lands nowhere it could be published from. `clone` (the workspaces
+ * folder clones, store.mjs) makes a first copy a clone of the dataset's base (`cloneIn`)
+ * instead of a copy over the LAN.
  */
-export async function provisionData(repo, workspaceDir, log = async () => {}) {
+export async function provisionData(repo, workspaceDir, log = async () => {}, { write = true, clone = false } = {}) {
   const vars = {}
   const notes = []
   const manifest = await manifestOf(repo)
@@ -271,16 +312,35 @@ export async function provisionData(repo, workspaceDir, log = async () => {}) {
           }
         }
         vars[ds.env] = dest
-      } else if (ds.access === 'write') {
+      } else if (ds.access === 'write' && write) {
         const dir = path.join(workspaceDir, 'data', repo.id, ds.name)
-        await fsp.mkdir(dir, { recursive: true })
         const { env, path: from } = await sourceOf(repo, ds)
-        const { rsh, target } = await rsyncSsh(env)
-        await log(`${repo.name}: copying ${ds.name} in`)
-        await run('rsync', ['-a', '--no-owner', '--no-group', '-e', rsh, `${target}:${from.replace(/\/+$/, '')}/`, `${dir}/`])
-        // What the source held as the copy was made: a publish tells a file this chat deleted
-        // from one that appeared on the source since by this list (`planDeletes`).
-        await writeSeed(workspaceDir, repo.id, ds.name, (await listSource(env, from)).files)
+        const kept = await hasSeed(workspaceDir, repo.id, ds.name)
+        if (!kept && clone) await cloneIn(repo, ds, env, from, workspaceDir, dir, log, notes)
+        else await inTurn(sourceKey(env, from), async () => {
+          // A copy this chat already has is brought up to date, never copied over: a setup run
+          // again (retrySetup, /addRepo) rsynced the source over it, putting back what the chat
+          // had deleted and overwriting what it had changed.
+          if (kept) {
+            await log(`${repo.name}: bringing ${ds.name} up to date`)
+            await pullIn(repo, ds, workspaceDir)
+            await reseed(env, from, workspaceDir, repo.id, ds.name, dir).catch(() => {})
+            return
+          }
+          await fsp.mkdir(dir, { recursive: true })
+          const { rsh, target } = await rsyncSsh(env)
+          // Listed before and after the copy. A publish tells a file this chat deleted from one
+          // that appeared on the source since by the seed (`planDeletes`), so the seed may hold
+          // only what the copy holds (`seenSeed`), as the copy holds it. One listing after the
+          // copy put a file that reached the source mid-copy in the seed, read as this chat's
+          // deletion; one changed mid-copy read as a clash. Now the first is new and pulled, and
+          // the second is `behind`: the copy's version is the earlier listing's.
+          const before = await listSource(env, from)
+          await log(`${repo.name}: copying ${ds.name} in`)
+          await run('rsync', ['-a', '--no-owner', '--no-group', '-e', rsh, `${target}:${from.replace(/\/+$/, '')}/`, `${dir}/`])
+          const [after, local] = await Promise.all([listSource(env, from), listLocal(dir)])
+          await writeSeed(workspaceDir, repo.id, ds.name, seenSeed({ seed: seenSeed({ seed: {}, source: before.files, localStats: local.stats }), source: after.files, localStats: local.stats }))
+        })
         vars[ds.env] = dir
       }
     } catch (err) {
@@ -289,6 +349,153 @@ export async function provisionData(repo, workspaceDir, log = async () => {}) {
   }
   for (const n of notes) await log(`${repo.name}: ${n}`)
   return { vars, notes }
+}
+
+// ── a write dataset cloned from its base, where the workspaces folder clones ────────────
+
+/** A base checked against its source this recently is cloned as it is: a chat after a chat costs no listing. */
+const BASE_FRESH_MS = 5 * 60 * 1000
+/**
+ * How often a refresh also compares small files by content. A refresh by size and time never
+ * heals a file changed on the source at the same size within the same second, and every clone
+ * after would carry the stale one.
+ */
+const CHECKSUM_EVERY_MS = 7 * 24 * 60 * 60 * 1000
+
+const isDir = (p) =>
+  fsp.lstat(p).then(
+    (s) => s.isDirectory(),
+    () => false
+  )
+
+async function readJson(file) {
+  try {
+    return JSON.parse(await fsp.readFile(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+async function writeJson(file, value) {
+  await fsp.writeFile(`${file}.tmp`, JSON.stringify(value))
+  await fsp.rename(`${file}.tmp`, file)
+}
+
+/**
+ * The base of a write dataset, `<workspaces>/.bases/<repo>/<name>`: the source as last fetched,
+ * read-only (`a-w`, as a read dataset is), and written only from the source, here. Made once,
+ * into `.incoming` and renamed, so a half-made base is never cloned; after that brought up to
+ * date with `rsync --delete` when last checked more than `BASE_FRESH_MS` ago. A file rsync
+ * replaces is a new file, so every clone keeps the version it was made with.
+ */
+async function refreshBase(env, from, base, log, label) {
+  const stamp = path.join(path.dirname(base), `.${path.basename(base)}.json`)
+  const st = await readJson(stamp)
+  const { rsh, target } = await rsyncSsh(env)
+  const src = `${target}:${from.replace(/\/+$/, '')}/`
+  if (!(await isDir(base))) {
+    const incoming = `${base}.incoming`
+    await log(`${label}: making the shared copy, once — later chats clone it`)
+    await fsp.mkdir(incoming, { recursive: true })
+    await run('chmod', ['-R', 'u+w', incoming])
+    await run('rsync', ['-a', '--delete', '--no-owner', '--no-group', '-e', rsh, src, `${incoming}/`])
+    await run('chmod', ['-R', 'a-w', incoming])
+    await fsp.rename(incoming, base)
+    await writeJson(stamp, { at: Date.now(), checkedAt: Date.now() })
+    return
+  }
+  if (Date.now() - (Number(st?.at) || 0) < BASE_FRESH_MS) return
+  await log(`${label}: bringing the shared copy up to date`)
+  const deep = Date.now() - (Number(st?.checkedAt) || 0) > CHECKSUM_EVERY_MS
+  await run('chmod', ['-R', 'u+w', base])
+  try {
+    await run('rsync', ['-a', '--delete', '--no-owner', '--no-group', '-e', rsh, src, `${base}/`])
+    if (deep) await run('rsync', ['-a', '--checksum', '--max-size=1m', '--no-owner', '--no-group', '-e', rsh, src, `${base}/`])
+  } finally {
+    await run('chmod', ['-R', 'a-w', base]).catch(() => {})
+  }
+  await writeJson(stamp, { at: Date.now(), checkedAt: deep ? Date.now() : Number(st?.checkedAt) || 0 })
+}
+
+/**
+ * A chat's first copy of a write dataset where the workspaces folder clones (store.mjs): the
+ * base brought up to date, cloned with `cp --reflink=always` into a staging folder only Outpost
+ * sees, made writable, then renamed into the workspace. Seconds and a few megabytes where a
+ * full copy over the LAN takes most of a minute and gigabytes. The seed is the clone's own
+ * listing, so it holds exactly what the copy holds; what the source has newer arrives with the
+ * next sync, as `behind` or new. A base that could not be refreshed but exists is cloned as it
+ * is, with a note. A clone that fails is an error: never a silent byte copy of the whole base.
+ * One per base at a time, with its refresh (`inTurn`), so no clone reads a base mid-refresh.
+ */
+async function cloneIn(repo, ds, env, from, workspaceDir, dir, log, notes) {
+  const bases = path.join(path.dirname(workspaceDir), BASES)
+  const base = path.join(bases, repo.id, ds.name)
+  await inTurn(`base\u0000${base}`, async () => {
+    await fsp.mkdir(path.dirname(base), { recursive: true })
+    try {
+      await refreshBase(env, from, base, log, `${repo.name}: ${ds.name}`)
+    } catch (err) {
+      if (!(await isDir(base))) throw err
+      notes.push(`${ds.name}: could not bring the shared copy up to date (${err.message}); cloned it as it was, and data_sync brings in what is newer`)
+    }
+    await log(`${repo.name}: cloning ${ds.name} in`)
+    const staging = path.join(bases, '.staging', randomBytes(6).toString('hex'))
+    await fsp.mkdir(path.dirname(staging), { recursive: true })
+    try {
+      await run('cp', ['-a', '--reflink=always', base, staging])
+      await run('chmod', ['-R', 'u+w', staging])
+      const files = parseListing(await run('rsync', ['-r', '--list-only', `${staging}/`], { timeout: LIST_TIMEOUT_MS }))
+      await placeInto(workspaceDir, repo.id, ds.name, dir, staging, files)
+    } finally {
+      if (await isDir(staging)) {
+        await run('chmod', ['-R', 'u+w', staging]).catch(() => {})
+        await fsp.rm(staging, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  })
+}
+
+/**
+ * The base of write dataset `name` under `workspacesDir`, made or brought up to date, in its
+ * turn; answers its path. For tools/store-migrate.mjs, which clones each chat's copy from it.
+ */
+export async function ensureBase(repo, name, workspacesDir, log = async () => {}) {
+  const ds = await datasetNamed(repo, name, 'write')
+  const { env, path: from } = await sourceOf(repo, ds)
+  const base = path.join(workspacesDir, BASES, repo.id, ds.name)
+  await inTurn(`base\u0000${base}`, async () => {
+    await fsp.mkdir(path.dirname(base), { recursive: true })
+    await refreshBase(env, from, base, log, `${repo.name}: ${ds.name}`)
+  })
+  return base
+}
+
+/**
+ * The clone renamed into `data/<repo>/<name>`, with its seed and its cloned marker. The session
+ * starts before setup and can write its workspace, so `data` and `data/<repo>` must be real
+ * folders, never links — a link would carry the rename, and the seed, wherever it points — and
+ * a folder already holding files without a seed is refused rather than replaced.
+ */
+async function placeInto(workspaceDir, repoId, name, dir, staging, files) {
+  for (const p of [path.join(workspaceDir, 'data'), path.join(workspaceDir, 'data', repoId)]) {
+    await fsp.mkdir(p).catch((err) => {
+      if (err.code !== 'EEXIST') throw err
+    })
+    if (!(await isDir(p))) throw new Error(`${path.relative(workspaceDir, p)} is not a folder (a link?); the clone was not put there`)
+  }
+  if (await isDir(dir)) {
+    if ((await fsp.readdir(dir)).length) throw new Error(`data/${repoId}/${name} already holds files and no seed; move them out and run setup again`)
+    await fsp.rmdir(dir)
+  }
+  await writeSeed(workspaceDir, repoId, name, files)
+  await fsp.writeFile(path.join(workspaceDir, 'data', repoId, clonedMarker(name)), JSON.stringify({ at: Date.now() }))
+  try {
+    await fsp.rename(staging, dir)
+  } catch (err) {
+    await fsp.rm(seedPath(workspaceDir, repoId, name), { force: true })
+    await fsp.rm(path.join(workspaceDir, 'data', repoId, clonedMarker(name)), { force: true })
+    throw err
+  }
 }
 
 /** The manifest's dataset by name, or a refusal naming what there is. */
@@ -326,6 +533,12 @@ async function readSeed(workspaceDir, repoId, name) {
   }
 }
 
+const hasSeed = (workspaceDir, repoId, name) =>
+  fsp.stat(seedPath(workspaceDir, repoId, name)).then(
+    () => true,
+    () => false
+  )
+
 async function writeSeed(workspaceDir, repoId, name, files) {
   const file = seedPath(workspaceDir, repoId, name)
   await fsp.mkdir(path.dirname(file), { recursive: true })
@@ -338,9 +551,9 @@ async function writeSeed(workspaceDir, repoId, name, files) {
  * seen — a file the copy holds as listed (`localStats`), as listed; any other still in the seed,
  * as the seed had it, so a change there since stays one (a conflict, `behind`, a clash). A file
  * the source gained that never reached the copy is left out, and so stays new. Writing the whole
- * listing made it "deleted here" instead (2026-10-21: a narrow publish took a night's batch run
- * and four folders into the seed, never pulled, and every sync after left them out as this
- * chat's deletions); writing the listing for every file the copy has, however old, made a stale
+ * listing made it "deleted here" instead (a narrow publish once took folders outside
+ * it into the seed, never pulled, and every sync after left them out as this chat's
+ * deletions); writing the listing for every file the copy has, however old, made a stale
  * one read as edited here.
  */
 export function seenSeed({ seed, source, localStats }) {
@@ -385,7 +598,7 @@ export function parseListingDirs(text) {
 /** What the source holds under `from`: `{ files }` as `parseListing` reads them, `dirs` its folders. */
 async function listSource(env, from) {
   const { rsh, target } = await rsyncSsh(env)
-  const text = await run('rsync', ['-r', '--list-only', '-e', rsh, `${target}:${from.replace(/\/+$/, '')}/`])
+  const text = await run('rsync', ['-r', '--list-only', '-e', rsh, `${target}:${from.replace(/\/+$/, '')}/`], { timeout: LIST_TIMEOUT_MS })
   return { files: parseListing(text), dirs: parseListingDirs(text) }
 }
 
@@ -578,6 +791,10 @@ export async function removeFromSource(repo, name, workspaceDir, files, folders 
   const { env, path: to } = await sourceOf(repo, ds)
   const rels = [...new Set((files || []).map(sourceRelative))]
   const dirs = [...new Set((folders || []).map(sourceRelative))]
+  return inTurn(sourceKey(env, to), () => removeNamed(repo, ds, env, to, workspaceDir, rels, dirs))
+}
+
+async function removeNamed(repo, ds, env, to, workspaceDir, rels, dirs) {
   for (let i = 0; i < rels.length; i += REMOVE_CHUNK) {
     const chunk = rels.slice(i, i + REMOVE_CHUNK)
     await sshRun(env, `cd ${q(to)} && rm -f -- ${chunk.map(q).join(' ')}`, { timeout: COPY_TIMEOUT_MS })
@@ -625,24 +842,37 @@ export async function removeFromSource(repo, name, workspaceDir, files, folders 
  * `--info=skip1` names those `--update` kept because the source's is newer. Without both a
  * publish of files an earlier partial run had sent answered "0 files" and nothing else, and
  * the chat could not tell sent from never seen (2026-10-05).
+ *
+ * `sendOnly`, for a workspace about to be deleted (`publishBeforeDelete`): the same plan and the
+ * same send, but nothing pulled into the copy — no new, conflicting or behind file, which a
+ * delete then throws away; a large folder landing meant gigabytes written for nothing. A file
+ * behind here is left out of the send as a clash is, since without the pull this copy's older
+ * version is all there is to send. A clash's version is still fetched beside the copy: a clash
+ * refuses the delete, and the person merging it needs that version.
+ *
+ * One at a time per source, with every other publish, sync and removal (`inTurn`).
  * Answers `{ dataset, to, sent, same, newer, pulled, conflicts, dropped, resent, pending: [path], pendingFolders: [path], errors: [line], partial }`.
  */
-export async function publishWrite(repo, name, workspaceDir, sub = '', { emptyToo = false } = {}) {
+export async function publishWrite(repo, name, workspaceDir, sub = '', { emptyToo = false, sendOnly = false } = {}) {
   const ds = await datasetNamed(repo, name, 'write')
   const dir = path.join(workspaceDir, 'data', repo.id, ds.name)
   const rel = String(sub || '').trim().replace(/^\/+|\/+$/g, '')
   if (rel && (path.isAbsolute(rel) || rel.split('/').includes('..'))) throw new Error(`"${sub}" must be a folder inside ${ds.name}`)
   if (rel && !(await fsp.stat(path.join(dir, rel)).catch(() => null))?.isDirectory()) throw new Error(`${ds.name} has no folder "${rel}"`)
   const { env, path: to } = await sourceOf(repo, ds)
+  return inTurn(sourceKey(env, to), () => sendWrite(repo, ds, workspaceDir, dir, rel, env, to, { emptyToo, sendOnly }))
+}
+
+async function sendWrite(repo, ds, workspaceDir, dir, rel, env, to, { emptyToo, sendOnly }) {
   const { rsh, target } = await rsyncSsh(env)
   const remote = `${target}:${to.replace(/\/+$/, '')}/`
   // The source first: what is there and not here is pulled in, bar what this chat took away.
-  const plan = await pullIn(repo, ds, workspaceDir, rel, { emptyToo })
+  const plan = await pullIn(repo, ds, workspaceDir, rel, { emptyToo, sendOnly })
   const from = rel ? ['-R', `${dir}/./${rel}/`] : [`${dir}/`]
   // A clash is the one file here the plan says not to send. `--update` stays as the backstop for
   // a write there between the listing and the send.
   const skip = path.join(await fsp.mkdtemp(path.join(os.tmpdir(), 'outpost-send-')), 'exclude')
-  await fsp.writeFile(skip, plan.clashes.map(excludeRule).join('\n') + '\n')
+  await fsp.writeFile(skip, [...plan.clashes, ...(sendOnly ? plan.behind : [])].map(excludeRule).join('\n') + '\n')
   let out
   let stderr = ''
   let partial = false
@@ -675,8 +905,9 @@ export async function publishWrite(repo, name, workspaceDir, sub = '', { emptyTo
  * What the source holds and the copy does not, brought in — bar what this chat deleted on
  * purpose (`planDeletes`): the exact files by name (`--files-from` sends nothing else), so a
  * candidate stays gone here. Answers the plan with `pulled` (fresh and conflicts together).
+ * `sendOnly` pulls nothing into the copy (`publishWrite`); the rest is the same.
  */
-async function pullIn(repo, ds, workspaceDir, rel = '', { emptyToo = false } = {}) {
+async function pullIn(repo, ds, workspaceDir, rel = '', { emptyToo = false, sendOnly = false } = {}) {
   const dir = path.join(workspaceDir, 'data', repo.id, ds.name)
   const theirsDir = theirsPath(workspaceDir, repo.id, ds.name)
   const { env, path: from } = await sourceOf(repo, ds)
@@ -687,7 +918,7 @@ async function pullIn(repo, ds, workspaceDir, rel = '', { emptyToo = false } = {
   const plan = planDeletes({ seed, source: source.files, local: local.files, localStats: local.stats, removed: await readRemoved(repo.id, ds.name), theirs, rel, sourceDirs: source.dirs, localDirs: local.dirs, emptyToo })
   // Removed there since this chat saw it, and untouched here: gone here too, before any send.
   const droppedFolders = await dropFromCopy(dir, plan.removedThere)
-  const pulled = [...plan.fresh, ...plan.conflicts, ...plan.behind]
+  const pulled = sendOnly ? [] : [...plan.fresh, ...plan.conflicts, ...plan.behind]
   await fetchFiles(env, from, pulled, dir)
   // A clash's source version goes beside the copy, never into it, so no publish sends it; the
   // seed marks the clash, so the file is not sent while that version is there unmerged.
@@ -731,10 +962,12 @@ export function excludeRule(p) {
 export async function syncWrite(repo, name, workspaceDir) {
   const ds = await datasetNamed(repo, name, 'write')
   const { env, path: from } = await sourceOf(repo, ds)
-  const plan = await pullIn(repo, ds, workspaceDir)
-  // Listed again after the pull: a file written there in between is not in the copy, so stays new.
-  await reseed(env, from, workspaceDir, repo.id, ds.name, path.join(workspaceDir, 'data', repo.id, ds.name)).catch(() => {})
-  return { dataset: ds.name, from: `${env.name}:${from}`, pulled: plan.pulled, conflicts: plan.conflicts, behind: plan.behind, clashes: plan.clashes, dropped: plan.removedThere, resent: plan.editedHere, pending: plan.candidates }
+  return inTurn(sourceKey(env, from), async () => {
+    const plan = await pullIn(repo, ds, workspaceDir)
+    // Listed again after the pull: a file written there in between is not in the copy, so stays new.
+    await reseed(env, from, workspaceDir, repo.id, ds.name, path.join(workspaceDir, 'data', repo.id, ds.name)).catch(() => {})
+    return { dataset: ds.name, from: `${env.name}:${from}`, pulled: plan.pulled, conflicts: plan.conflicts, behind: plan.behind, clashes: plan.clashes, dropped: plan.removedThere, resent: plan.editedHere, pending: plan.candidates }
+  })
 }
 
 /**

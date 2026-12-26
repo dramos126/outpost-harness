@@ -1,8 +1,8 @@
 node_modules
 dist
 
-# Your colony: which repo sits on which plot, and what you archived. Holds the names and
-# paths of the repos you work in, so it stays out of the repository.
+# What Outpost saves when it runs from a checkout: settings, the archive list, hook state. It
+# holds the names and paths of the repos you work in, so it stays out of the repository.
 data/*.json
 data/*.tmp
 # The retry supervisor's decision log, which names the repos your sessions run in.

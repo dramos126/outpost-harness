@@ -3,7 +3,7 @@
  *
  * This exists because a `?token=…` link is a credential shaped like a URL, and URLs go
  * places credentials should not: browser history, the bookmark bar, cross-device sync, a
- * screenshot. On a home LAN where other people — and other people's children — have devices,
+ * screenshot. On a home LAN where other people have devices,
  * the realistic way in is not someone attacking the token but someone finding a machine that
  * already has it. So:
  *

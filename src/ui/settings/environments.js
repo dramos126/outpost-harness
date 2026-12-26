@@ -9,6 +9,8 @@
  */
 import { addSecret, deleteEnvironment, forgetHostKey, saveEnvironment, testEnvironment } from '../../api.js'
 import { escape } from './escape.js'
+import { HEALTH_LINE } from './integrations.js'
+import { LOGO } from './logos.js'
 
 /**
  * The two choices in the key list that are not a key yet. `@` because no secret name can hold
@@ -36,7 +38,7 @@ function textToActions(text) {
   return { actions, bad }
 }
 
-/** A host's own key is named after it, in the store's alphabet: `host-docker-local`. */
+/** A host's own key is named after it, in the store's alphabet: `host-app-server`. */
 const keyNameFor = (host) =>
   `host-${String(host || '')
     .toLowerCase()
@@ -45,12 +47,13 @@ const keyNameFor = (host) =>
 
 export const html = `
         <section class="group" id="g-env">
-          <h3>Hosts</h3>
+          <h3 class="int-title">${LOGO.hosts}Hosts</h3>
+          ${HEALTH_LINE}
           <p class="lede">Other machines Outpost can reach: to copy data from before a chat starts, and to do what you allow below for chats on a repo that names the host. Make a key for a host here and put its public half in that machine's <code>~/.ssh/authorized_keys</code>. Tested, not assumed: a host is trusted the first time and refused if its identity changes, until you say otherwise.</p>
           <div class="envs"></div>
           <form class="env-form">
             <h4 class="env-form-title">Add a host</h4>
-            <div class="row"><label class="sub"><span>Name</span><input class="input" name="name" placeholder="docker-local" required /></label><label class="sub"><span>Address</span><input class="input mono" name="host" placeholder="192.0.2.10" required /></label><label class="sub"><span>Log in as</span><input class="input" name="user" placeholder="deploy" /></label><label class="sub"><span>Port</span><input class="input" name="port" placeholder="22" size="4" /></label><label class="sub"><span>Access key</span><select class="select" name="key"></select></label></div>
+            <div class="row"><label class="sub"><span>Name</span><input class="input" name="name" placeholder="app-server" required /></label><label class="sub"><span>Address</span><input class="input mono" name="host" placeholder="192.0.2.10" required /></label><label class="sub"><span>Log in as</span><input class="input" name="user" placeholder="deploy" /></label><label class="sub"><span>Port</span><input class="input" name="port" placeholder="22" size="4" /></label><label class="sub"><span>Access key</span><select class="select" name="key"></select></label></div>
             <textarea class="input mono" name="keyValue" rows="3" hidden placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
             <label class="sub"><span>What a chat may do here, one per line — <code>name: read /path</code> to read the files under a path, <code>name: run command</code> to run that command exactly. Nothing until a repo names this host.</span><textarea class="input mono" name="actions" rows="3" placeholder="For example:&#10;logs: read /var/log/app&#10;status: run docker ps --format '{{.Names}} {{.Status}}'"></textarea></label>
             <div class="row"><button class="btn primary" type="submit">Add host</button><button class="btn ghost" type="button" data-env="cancel" hidden>Cancel</button></div>
@@ -200,11 +203,14 @@ export const methods = {
         const { actions, bad } = textToActions(f('actions').value)
         if (bad.length) throw new Error(`Not an action — write "name: read /path" or "name: run command": ${bad[0]}`)
         const res = await saveEnvironment({ name: f('name').value, host: f('host').value, user: f('user').value, port: f('port').value, key, actions })
+        // The server starts a saved host's status over; an old Test says nothing of it now.
+        this.results?.delete(res.environment.name)
         // A new key's public half opens on the host's own row: it has to go on that machine next.
         if (made) this.pubOpen = res.environment.name
         this.setEnvironments(res.environments || [])
         this.paintDataRows(this.readDataRows())
         this.resetHostForm()
+        this.refreshHealth()
         this.onToast(made ? `${res.environment.name} saved — put its public key on the host, then test it` : `${res.environment.name} saved — test it`)
         say('')
       } catch (err) {
@@ -222,6 +228,7 @@ export const methods = {
           const r = await testEnvironment(b.dataset.name)
           this.results.set(b.dataset.name, r)
           this.paintEnvironments()
+          this.refreshHealth()
           say('')
         } else if (act === 'edit') {
           const env = this.environments.find((x) => x.name === b.dataset.name)
@@ -246,10 +253,17 @@ export const methods = {
         } else if (act === 'remove') {
           const res = await deleteEnvironment(b.dataset.name)
           if (this.editingHost === b.dataset.name) this.resetHostForm()
+          this.results.delete(b.dataset.name)
           this.setEnvironments(res.environments || [])
+          this.refreshHealth()
           this.onToast(`${b.dataset.name} removed`)
         } else if (act === 'forget') {
           await forgetHostKey(b.dataset.host)
+          // As the server does with its own records, for every host at that address: an old Test
+          // would keep the row's error and button, and name it as failed beside the statuses.
+          for (const env of this.environments) if (env.host === b.dataset.host) this.results.delete(env.name)
+          this.paintEnvironments()
+          this.refreshHealth()
           this.onToast(`Forgot the key for ${b.dataset.host} — test again to trust the new one`)
         } else if (act === 'pub') {
           this.pubOpen = this.pubOpen === b.dataset.name ? '' : b.dataset.name

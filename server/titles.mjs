@@ -19,7 +19,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { readJsonFile } from './lib/fsutil.mjs'
-import { CLAUDE_BIN, claudeEnv } from './claude-auth.mjs'
+import { CLAUDE_BIN, HOST_RUN, claudeEnv } from './claude-auth.mjs'
 import { readPrompts } from './scan.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -221,18 +221,14 @@ async function nameFor(job) {
 }
 
 /**
- * One `claude -p` on Haiku, as custom-push.mjs runs one: no tools, no MCP servers, no hooks or
- * CLAUDE.md, and nothing written to disk — so it cannot change anything and is never a chat of
- * its own in the list. Signed in the way chats are, so it spends what they spend.
+ * One `claude -p` on Haiku, as custom-push.mjs runs one: no tools, no MCP servers, no hooks,
+ * settings or CLAUDE.md, and nothing written to disk (`HOST_RUN`) — so it cannot change anything
+ * and is never a chat of its own in the list. Signed in the way chats are, so it spends what they
+ * spend.
  */
 async function runCli(input) {
   const args = [
-    '-p',
-    '--safe-mode',
-    '--strict-mcp-config',
-    '--no-session-persistence',
-    '--permission-prompts',
-    'none',
+    ...HOST_RUN,
     '--model',
     'haiku',
     '--output-format',
@@ -241,8 +237,6 @@ async function runCli(input) {
     JSON.stringify(SCHEMA),
     '--system-prompt',
     SYSTEM,
-    '--tools',
-    '',
   ]
   const env = { ...process.env, ...(await claudeEnv()), DISABLE_AUTOUPDATER: '1' }
   return new Promise((resolve, reject) => {
@@ -264,6 +258,8 @@ async function runCli(input) {
       if (out.trim()) resolve(out)
       else reject(new Error(err.trim().split('\n').slice(-1)[0] || `the CLI exited ${code}`))
     })
+    // A CLI that dies before it reads: `close` says why, and an unheard EPIPE would end the server.
+    child.stdin.on('error', () => {})
     child.stdin.end(input)
   })
 }

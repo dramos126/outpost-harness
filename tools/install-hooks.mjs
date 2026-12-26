@@ -6,7 +6,7 @@
  * whatever was there and gains one entry, and an entry we already wrote is updated in place
  * rather than duplicated — running this twice is the same as running it once.
  *
- *   yarn hooks <repo> [--url http://127.0.0.1:5274/api/hook] [--dry-run]
+ *   node tools/install-hooks.mjs <repo> [--url http://127.0.0.1:5274/api/hook] [--dry-run]
  */
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -61,7 +61,7 @@ function applyUrl(hook, url) {
 async function main() {
   const { repo, url, dryRun } = parseArgs(process.argv.slice(2))
   if (!repo) {
-    console.error('usage: yarn hooks <repo> [--url <endpoint>] [--dry-run]')
+    console.error('usage: node tools/install-hooks.mjs <repo> [--url <endpoint>] [--dry-run]')
     process.exit(1)
   }
 

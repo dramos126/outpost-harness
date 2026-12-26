@@ -3,14 +3,22 @@ import path from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { SETUP_TOKEN, checkApiRequest, checkRequestOrigin, lanAddress, passwordAuthEnabled, setupRequired } from './auth.mjs'
-import { deleteEnvironment, listEnvironments, readAppearance, readSettings, saveAging, saveAppearance, saveContainers, saveContextLimits, saveEnvironment, saveGitIdentity, savePushDefault, writeSettings } from './config.mjs'
+import { deleteEnvironment, listEnvironments, readAppearance, readPlanLimits, readSettings, saveAging, saveAppearance, saveContainers, saveContextLimits, saveEnvironment, saveGitIdentity, savePlanLimits, savePushDefault, writeSettings } from './config.mjs'
 import { identityFor } from './workspaces/git.mjs'
 import { agingStatus, agingView, configureAging, readAgingLog, tick as agingTick } from './state/aging.mjs'
-import { testEnvironment } from './environments.mjs'
+import { hostAddress, testEnvironment } from './environments.mjs'
+import { clearAllHealth, clearHealth, hostKey, hostsStatus, outageOf, statusOf } from './integration-health.mjs'
 import { saveIntegrations } from './config.mjs'
-import { generateNotifyToken, integrationsView, jenkinsNotifyAllowed, listJenkinsJobs, remoteFor, saveIntegration, testGithub, testJenkins } from './integrations.mjs'
+import { generateNotifyToken, githubRepoOf, infisicalView, integrationsView, jenkinsListCheck, jenkinsListRefusal, jenkinsNotifyAllowed, keepProviderLogin, listJenkinsJobs, remoteFor, saveIntegration, testGithub, testJenkins } from './integrations.mjs'
+import { beginGithubApp, finishGithubApp, removeGithubApp, setGithubAppKey, testGithubApp } from './github-apps.mjs'
+import { testHomeAssistant } from './homeassistant/client.mjs'
+import { forgetCloudflare, testCloudflare } from './cloudflare/client.mjs'
+import { finishMonarchSignIn, startMonarchSignIn, testMonarch } from './monarch/client.mjs'
+import { finishGoogleSignIn, startGoogleSignIn, testGoogle } from './google/client.mjs'
+import { levelRow, levelRows, saveLevel } from './jenkins-levels.ts'
+import { answerMove, handAfter } from './jenkins-lists.ts'
 import { buildsFor, configureJenkins, describeResult, recordResult } from './jenkins-results.mjs'
-import { configureMcp, discordSentSince, fromThisMachine, handleMcp } from './mcp/index.mjs'
+import { configureMcp, discordSentSince, fromThisMachine, handleMcp, readyDecision } from './mcp/index.mjs'
 import { indexStats, search } from './search/index.mjs'
 import {
   configureRoutines,
@@ -37,7 +45,14 @@ import {
   stepRun,
   withLayouts,
 } from './state/routines.mjs'
-import { addKey, addToken, forgetHost, generateKey, listSecrets, removeSecret } from './secrets/index.mjs'
+import { walkNow, walkStatus } from './state/walks.mjs'
+import { configureLane, judge as judgeLane, runSettled as laneSettled } from './state/lane-build.mjs'
+import { reviewStart } from './state/lane-review.mjs'
+import { laneTools } from './state/lane-run.mjs'
+import { buildsSummary, checkNow, readBuilds, resumeShown, runThread, setPause, stacksFor, stopShown, takeOverShown } from './state/lane-view.mjs'
+import { addKey, addToken, forgetHost, generateKey, listRefs, listSecrets, providerOf, removeSecret } from './secrets/index.mjs'
+import { changedRefs, importRefs, placeOf, readRefs, renameOldRefs } from './secrets/references.mjs'
+import { LOGIN as INFISICAL_LOGIN, test as testInfisical } from './secrets/infisical.mjs'
 import {
   clearFailedLogins,
   configuredUser,
@@ -50,23 +65,62 @@ import {
   setPassword,
   verifyLoginAsync,
 } from './credentials.mjs'
-import { activeLauncher } from './launchers/index.mjs'
+import { activeLauncher, chatMidTurn, wakeChat } from './launchers/index.mjs'
+import { asideLead, askAside, heldAsides, listAsides, markTold } from './launchers/asides.mjs'
 import { readTaskOutput, stopBackgroundTask } from './launchers/tasks.mjs'
+import { waitDecision } from './launchers/waits.mjs'
+import { commitReport } from './state/commit-report.mjs'
 import { dropBackgroundTask, dropSubagent, hookEvents, hookStates, recordHookEvent } from './state/hooks.mjs'
 import { configureEvents, heldRoster, noteChange, openEventStream } from './events.mjs'
-import { deleteRepo as deleteCatalogueRepo, envSecretName, idFor, listRepos, nameFromUrl, repoById, saveRepo, testRemote } from './workspaces/catalogue.mjs'
-import { EnvRefusal, acceptEnv, envView } from './workspaces/environment.mjs'
+import { autoImplementRefused, autoMergeRefused, deleteRepo as deleteCatalogueRepo, envSecretName, idFor, listRepos, nameFromUrl, repoById, saveRepo, testRemote } from './workspaces/catalogue.mjs'
+import { repoVisibility } from './workspaces/auto-implement.mjs'
+import { recheckSaved } from './workspaces/levels.mjs'
+import { EnvRefusal, acceptEnv, confirmSecretChange, envView, lockedTouched } from './workspaces/environment.mjs'
 import { datasetNamed, manifestOf, readState as readDatasetState, syncRead } from './workspaces/datasets.mjs'
 
-import { saveClaudeAuth, claudeAuthView, finishClaudeSignIn, startClaudeSignIn, testClaude, writeClaudeEnvFile } from './claude-auth.mjs'
+import { saveClaudeAuth, claudeAuthView, finishClaudeSignIn, noteChatTurn, startClaudeSignIn, testClaude, writeClaudeEnvFile } from './claude-auth.mjs'
 import { machineChecks, missingOnThisMachine } from './machine.mjs'
 import { closeShell, defaultAccount, listShells, openShell, resizeShell, shellEvents, streamShell, writeShell } from './shell/index.mjs'
 import { requestCheck, startUnpushed, unpushedRepos } from './workspaces/unpushed.mjs'
 import os from 'node:os'
 
-/** Every integration the page draws, Claude's sign-in with them. */
+/**
+ * Every integration the page draws, Claude's sign-in with them, each with `health`: whether it
+ * last worked (integration-health.mjs). Hosts, set up under their own endpoints, is health alone.
+ * Read from what is recorded: nothing is called to fill one in.
+ */
 async function allIntegrations() {
-  return { ...(await integrationsView()), claude: await claudeAuthView() }
+  const all = { ...(await integrationsView()), claude: await claudeAuthView(), infisical: await infisicalView(), hosts: {} }
+  // A required part that is not there is `unconfigured`, whatever was last recorded.
+  const ready = {
+    claude: all.claude.configured,
+    github: all.github.configured,
+    jenkins: all.jenkins.configured && Boolean(all.jenkins.url),
+    homeassistant: all.homeassistant.configured && Boolean(all.homeassistant.url),
+    monarch: all.monarch.configured,
+    google: all.google.configured,
+    cloudflare: all.cloudflare.configured,
+    infisical: all.infisical.configured,
+  }
+  for (const [which, configured] of Object.entries(ready)) all[which] = { ...all[which], health: statusOf(which, configured) }
+  // Infisical's page says since when it has not answered: the last values go on being used.
+  if (ready.infisical) Object.assign(all.infisical.health, outageOf('infisical'))
+  all.hosts.health = hostsStatus((await listEnvironments()).map((e) => ({ name: e.name, of: hostAddress(e) })))
+  return all
+}
+
+/** A key or token saved or removed under Keys and tokens: whatever names it starts over. */
+async function secretChanged(name) {
+  const { integrations, environments } = await readSettings()
+  // Chats read Claude's from claude.env as they start: rewritten before the clear, or one started
+  // next runs on the replaced token and is counted against the new one.
+  if (integrations.claude?.secret === name) await writeClaudeEnvFile()
+  const named = ['claude', 'github', 'jenkins', 'homeassistant', 'monarch', 'google', 'cloudflare'].filter((which) => {
+    const i = integrations[which]
+    return i?.secret === name || i?.clientSecret === name
+  })
+  if (name === INFISICAL_LOGIN) named.push('infisical')
+  clearHealth(...named, ...environments.filter((e) => e.key === name).map((e) => hostKey(e.name)))
 }
 
 /**
@@ -84,7 +138,10 @@ import {
   addableChat,
   DEFAULT_PERMISSION_MODE,
   createWorkspace,
+  restorableWorkspaces,
+  restoreWorkspace,
   deleteWorkspace,
+  startBranchTidy,
   detectRepoPorts,
   finishWorkspaceRepo,
   forgetStatusForSession,
@@ -97,6 +154,9 @@ import {
   heldWorkOf,
   noteSession,
   publishForChat,
+  checkStandard,
+  repoSettings,
+  postStandardStatus,
   pushWorkspaceRepo,
   readLog,
   githubRepoFor,
@@ -110,6 +170,8 @@ import {
   scanForRegister,
   scanForRescan,
   applyRescan,
+  refreshStandard,
+  repoStandard,
   retrySetup,
   retryWorkspace,
   routineContextFor,
@@ -124,6 +186,7 @@ import {
 import { privateNetworkReady } from './containers/index.mjs'
 import { MAX_ATTEMPTS, clearRetry, restartNow, retryStates } from './state/retry.mjs'
 import { notifySettings, saveNotifySettings, testNotify } from './notify/index.mjs'
+import { DEFAULT_PROFILE, DESCRIPTION_MAX, PROFILE_MAX, TOPIC_MAX, deleteTopic, listTopics, readProfile, readTopic, saveProfile, saveTopic } from './memory/index.mjs'
 import { saveUpload, MAX_BYTES } from './uploads.mjs'
 import { applyTitles, setName } from './titles.mjs'
 import { readUsage } from './usage.ts'
@@ -136,7 +199,7 @@ import { commandNeedsWorkspace, outpostCommandText } from './outpost-commands.mj
 import { harnessStatus, messagesOf, noteIdle, readAgents, readCommands, readFileVersion, readFiles, readImage, readTranscript, scanAll, sessionIdOf, setThreadArchived } from './scan.mjs'
 import { BIN_BYTES, DOWNLOAD_BYTES, placeFiles, readWorkspaceBytes, readWorkspaceFile, workspaceDir as workspaceDirOf } from './workspaces/files.mjs'
 import { containerRoot, containerStart, findInWorkspace, listTmpDir, listWorkspaceDir, readTmpBytes, readTmpFile } from './workspaces/browse.mjs'
-import { isAlive as unitAlive, latestForWorkspace } from './launchers/structured.mjs'
+import { isAlive as unitAlive, isLive, latestForSession, latestForWorkspace, midTurnLead } from './launchers/structured.mjs'
 import { previews, servePreview } from './lib/preview.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -300,7 +363,7 @@ export async function fullRoster() {
     // policy, and a page showing "2 of 5" against a server configured for three is worse
     // than one that had to ask.
     t.retry = rec
-      ? { attempts: rec.attempts, max: MAX_ATTEMPTS, nextAt: rec.nextAt, why: rec.why, exhausted: rec.exhausted, lastError: rec.lastError, held: Boolean(rec.held), heldContext: rec.heldContext || 0 }
+      ? { at: rec.at || 0, attempts: rec.attempts, max: MAX_ATTEMPTS, lastAttemptAt: rec.lastAttemptAt || 0, nextAt: rec.nextAt, why: rec.why, exhausted: rec.exhausted, lastError: rec.lastError, held: Boolean(rec.held), heldContext: rec.heldContext || 0 }
       : null
 
     // A session started in a workspace belongs to that chat. Stamped here, beside the other
@@ -319,8 +382,8 @@ export async function fullRoster() {
     // for the chat list's chip; every other chat carries null. (A desktop session's own
     // scheduled-task id is `cliTaskId`, harnesses.md.) `answered` once the person has spoken in
     // it (`spokenAt`; nobody can before it is promoted): from then on a turn's end is news, not
-    // the run asking again.
-    t.routine = ws.routine?.promoted ? { id: ws.routine.id, name: ws.routine.name, runId: ws.routine.runId, answered: Boolean(ws.spokenAt) } : null
+    // the run asking again. `said` is the first line of a walk's ending, which the chat list quotes.
+    t.routine = ws.routine?.promoted ? { id: ws.routine.id, name: ws.routine.name, runId: ws.routine.runId, answered: Boolean(ws.spokenAt), ...(ws.routine.said ? { said: ws.routine.said } : {}) } : null
     if (ws.routine && !ws.routine.promoted) t.workspace.hidden = true
     // A chat that defines a routine (routines.md, *Defining chats*): listed, so the page can open
     // and drive it, and flagged, so it draws it under Routines and never under Chats. `roster()`
@@ -379,14 +442,16 @@ export async function fullRoster() {
  * workspace with no listed chat reads to the page as one stranded (routines.md) — and
  * `routines` is the sidebar's list, so it repaints on the same push; `drafts` are the unsaved
  * defining chats, and each defining chat's `defines` is named (routines.md, *Defining chats*). A
- * routine store that will not read costs the list, never the roster.
+ * routine store that will not read costs the list, never the roster. `builds` is the Builds tab's
+ * line (lane.md, *The page*), null when the lane cannot be read.
  */
 export async function roster() {
   const full = await fullRoster()
   const routines = await routineSummaries().catch(() => [])
+  const builds = await buildsSummary(full).catch(() => null)
   const threads = full.threads.filter((t) => !t.workspace?.hidden)
   const workspaces = full.workspaces.filter((w) => !w.hidden)
-  return { ...full, threads, workspaces, routines, drafts: stampDefining(threads, workspaces, routines) }
+  return { ...full, threads, workspaces, routines, builds, drafts: stampDefining(threads, workspaces, routines) }
 }
 
 
@@ -421,6 +486,11 @@ configureRoutines({
   lastReply,
   discordSentSince,
   tokensOf,
+  // A walk's verdict moves the repo's level at once; `alive` tells a walk a restart cut off.
+  walkKept: refreshStandard,
+  // A build run's ending is the lane's to judge and to tell (lane.md).
+  lane: { judge: judgeLane, settled: laneSettled },
+  alive: async (thread) => (await activeLauncher()).isAlive(thread),
   // A run that ended `nothing` or `done`: its session ended at once (routines.md). A refusal is
   // made a throw, which the runner logs.
   endSession: async (thread) => {
@@ -435,10 +505,22 @@ configureRoutines({
 hookEvents.on('tool', (e) => {
   noteRunTool(e).catch(() => {})
 })
+// What a chat's turn says of the Claude sign-in it ran on (integrations.md).
+hookEvents.on('turn', ({ sessionId, failure }) => {
+  // Only while its unit runs: an ended chat carried on by hand has the same session id, and this machine's login.
+  const startedAt = async () => {
+    const rec = await latestForSession(sessionId)
+    return rec && (await isLive(rec)) ? rec.startedAt : 0
+  }
+  noteChatTurn(failure, startedAt).catch((err) => console.error(`claude health: ${err.message}`))
+})
+configureLane({ deleteChat: (id) => deleteWorkspace(id, { endSession: endWorkspaceSessions }), wakeChat, chatMidTurn })
 configureHandoffs({ roster })
 // Unpushed work for the chat list's chip: checked after a call that can change a checkout, when
 // a drawer into the chat goes quiet, and on a slow poll (workspaces-git.md).
 startUnpushed()
+// A landed work branch GitHub still has: looked at again each hour (workspaces-git.md).
+startBranchTidy()
 shellEvents.on('quiet', (e) => requestCheck(e.workspace))
 // The file sessions read Claude's sign-in from is made from the store and the settings at
 // every start, so it never says other than they do (claude-auth.mjs).
@@ -462,6 +544,8 @@ configureMcp({
   publishForChat,
   syncForChat,
   setupStatus,
+  checkStandard,
+  repoSettings,
   routineContextFor,
   routines: {
     list: listRoutines,
@@ -480,6 +564,8 @@ configureMcp({
     step: stepRun,
     end: endRun,
   },
+  lane: { ...laneTools, stacks: stacksFor },
+  reviewStart,
   // `chats_digest` (routines.md, *The digest*): from the whole roster, each chat's transcript and
   // git, since the time asked for, else this routine's last run, else a day ago. The run itself
   // is left out with every other run.
@@ -652,6 +738,11 @@ const BODY_LIMIT = 4 * 1024 * 1024
  * request let a loop on this machine push the store as fast as it could post.
  */
 const HOOK_BODY_LIMIT = 1024 * 1024
+/**
+ * A written answer to a session's question goes into its context as the tool's result, which
+ * is no place for a pasted file: a few paragraphs is an answer, more is a message.
+ */
+const TEXT_ANSWER_MAX = 4000
 /** `/api/upload` alone takes more: the decoded cap in `uploads.mjs`, plus base64's third and the envelope. */
 const UPLOAD_BODY_LIMIT = Math.ceil(MAX_BYTES * 1.4)
 
@@ -660,7 +751,7 @@ const UPLOAD_BODY_LIMIT = Math.ceil(MAX_BYTES * 1.4)
  * asks several of these a second, and counting them as writes would mean the loop's roster
  * is never the one handed out.
  */
-const READ_POSTS = new Set(['/api/transcript', '/api/image', '/api/agents', '/api/commands', '/api/task/output', '/api/files', '/api/file', '/api/file/bytes', '/api/file/preview', '/api/dir', '/api/find', '/api/tokens','/api/prompt', '/api/efforts', '/api/models', '/api/handoff/text'])
+const READ_POSTS = new Set(['/api/transcript', '/api/image', '/api/agents', '/api/commands', '/api/task/output', '/api/files', '/api/file', '/api/file/bytes', '/api/file/preview', '/api/dir', '/api/find', '/api/tokens','/api/prompt', '/api/efforts', '/api/models', '/api/handoff/text', '/api/asides'])
 
 /**
  * `/proc/<pid>/root` of the chat's running container and its start time (`since`), or both
@@ -739,20 +830,6 @@ export async function apiMiddleware(req, res, next) {
   }
 }
 
-/**
- * Whether `incoming` would change a locked entry of `previous` — the same test `acceptEnv`
- * gates on (environment.mjs), used only to order an import; a disagreement costs order,
- * never the gate.
- */
-function touchesLocked(incoming, previous) {
-  const after = new Map((Array.isArray(incoming) ? incoming : []).map((e) => [String(e?.name || '').trim(), e]))
-  return (previous || []).some((old) => {
-    if (!old.locked) return false
-    const now = after.get(old.name)
-    return !now || now.locked !== true || (now.secret === true) !== old.secret || (old.secret ? typeof now.value === 'string' && now.value !== '' : String(now.value ?? '') !== old.value)
-  })
-}
-
 async function route(req, res, next) {
   const url = new URL(req.url, 'http://localhost')
   // Sessions calling Outpost's tools: not the page, and not under /api — gated on a loopback
@@ -769,12 +846,19 @@ async function route(req, res, next) {
       return send(res, 403, { ok: false, error: 'Not authorised to report hook events' })
     }
     try {
-      const rec = await recordHookEvent(await readJsonBody(req, HOOK_BODY_LIMIT))
+      const payload = await readJsonBody(req, HOOK_BODY_LIMIT)
+      const rec = await recordHookEvent(payload)
       // A malformed payload is answered, never thrown on: a hook that hangs or errors is a
       // hook that slows down somebody's actual session.
-      return rec
-        ? send(res, 200, { ok: true, status: rec.status })
-        : send(res, 200, { ok: false, error: 'Not a hook payload: no session id, or a field past its limit' })
+      if (!rec) return send(res, 200, { ok: false, error: 'Not a hook payload: no session id, or a field past its limit' })
+      // The CLI reads this answer: a wait in the foreground is refused here, and a subagent asking
+      // for agent:ready, for a session Outpost started — hooks are installed per user, and one run
+      // by hand reports here too (launchers.md, integrations-ci.md).
+      const deny = waitDecision(payload) || readyDecision(payload)
+      const refused = deny && (await (await activeLauncher()).owns(String(payload.session_id || '')))
+      // Or a commit that broke the repo's standard is told to the session that made it (hooks.md).
+      const answer = refused ? deny : await commitReport(payload)
+      return send(res, 200, { ok: true, status: rec.status, ...(answer ? { hookSpecificOutput: answer } : {}) })
     } catch (err) {
       return send(res, 200, { ok: false, error: String(err?.message || err) })
     }
@@ -867,11 +951,11 @@ async function route(req, res, next) {
         const mins = Math.ceil(gate.retryAfterMs / 60000)
         return send(res, 429, { error: `Too many attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'}.` })
       }
-      const body = await readJsonBody(req).catch(() => ({}))
-      // Counted before the check, not after a miss: the check now yields for the length of a
-      // scrypt, and counted after it, a burst of parallel guesses all passed `loginAllowed`
-      // before any of them was noted. A right answer clears it below.
+      // Counted here, before anything yields: the body arrives as slowly as its sender likes and
+      // the check takes a scrypt, and counted after either, any number of requests held open all
+      // passed `loginAllowed` before one was noted. A right answer clears it below.
       noteFailedLogin(addr)
+      const body = await readJsonBody(req).catch(() => ({}))
       if (!(await verifyLoginAsync(body.user, body.password))) {
         // One message for both halves: saying which was wrong hands over a valid username.
         return send(res, 401, { error: 'That username and password did not match' })
@@ -964,11 +1048,20 @@ async function route(req, res, next) {
       // what is saved.
       const repoId = idFor(String(body?.id || '').trim() || String(body?.name || '').trim() || nameFromUrl(body?.url))
       const existing = await repoById(repoId)
+      // Before the Environment: a save refused for this must not have moved a secret first.
+      const noAuto = await autoImplementRefused(body, existing)
+      if (noAuto) return send(res, 400, { ok: false, error: noAuto })
+      // A page from before there was a setting sends none of it, which keeps what is saved.
+      for (const k of ['autoMerge', 'autoMergeHold', 'autoMergeChats', 'reviewChatPulls']) if (body?.[k] === undefined && existing) body[k] = existing[k]
+      const noMerge = autoMergeRefused({ ...body, prJob: body?.prJob === undefined ? existing?.prJob : body.prJob })
+      if (noMerge) return send(res, 400, { ok: false, error: noMerge })
       if (Array.isArray(body?.env)) {
         try {
           body.env = await acceptEnv(repoId, body.env, existing?.env, {
             password: body.password,
             addr: req.socket?.remoteAddress || 'unknown',
+            // A new repo's draft (`/registerRepo`, Edit in Settings) has no value to lose.
+            namesToFill: !existing,
           })
         } catch (err) {
           return send(res, err instanceof EnvRefusal ? err.status : 400, { ok: false, error: String(err?.message || err) })
@@ -980,6 +1073,9 @@ async function route(req, res, next) {
       // The repo page no longer chooses tools; what a recipe had stays for its routines and
       // Jenkins-failure chats (workspaces.md).
       if (!Array.isArray(body?.tools) && existing) body.tools = existing.tools
+      if (body?.autoImplement === undefined && existing) body.autoImplement = existing.autoImplement
+      // Dropped by a page from before there was one, it would let untested heads through.
+      if (body?.prJob === undefined && existing) body.prJob = existing.prJob
       delete body.password
       // A custom push is the page's sentence and the steps its Test passed with — never
       // steps from the request, so what is saved is what was tested (custom-push.mjs).
@@ -992,7 +1088,14 @@ async function route(req, res, next) {
       } else if (body) {
         delete body.pushCustom
       }
+      // A folder is not a job (integrations-ci.md *A repo's Jenkins jobs*), on either list or as `prJob`.
+      const refused = await jenkinsListRefusal([body?.jenkinsJobs, body?.jenkinsFailureChats, [body?.prJob]], [existing?.jenkinsJobs, existing?.jenkinsFailureChats, [existing?.prJob]])
+      if (refused) return send(res, 400, { ok: false, error: refused })
+      // What they changed on it is theirs: Outpost asks before it changes that again.
+      body.jenkinsHand = handAfter(existing, body?.jenkinsJobs)
       const entry = await saveRepo(body)
+      // Its level again, as saved; not awaited, so the answer is not held up (levels.mjs).
+      recheckSaved(existing, entry)
       // Chats on it get the new Environment and data paths in their `.env.local` now.
       await refreshEnvFor(entry.id).catch(() => {})
       return send(res, 200, { ok: true, repo: (await reposView()).find((r) => r.id === entry.id), repos: await reposView() })
@@ -1039,6 +1142,12 @@ async function route(req, res, next) {
       }
     }
 
+    // What GitHub says of an address, for the repo page's "Build issues automatically".
+    if (url.pathname === '/api/catalogue/visibility' && req.method === 'GET') {
+      const { visibility } = await repoVisibility(String(url.searchParams.get('url') || ''))
+      return send(res, 200, { ok: true, visibility })
+    }
+
     // `/registerRepo <url>`: what a catalogue entry for it would hold, read off the repo and not
     // saved (workspaces.md). Slow on a first clone; a refusal is an answer, not a 500.
     if (url.pathname === '/api/catalogue/scan' && req.method === 'POST') {
@@ -1065,9 +1174,14 @@ async function route(req, res, next) {
       try {
         const before = await repoById(String(body?.id || ''))
         const next = await applyRescan(body?.id, body || {})
+        // The jobs come from the request, not the scan: asked as the repo page's save asks.
+        const refused = await jenkinsListRefusal([next.jenkinsJobs], [before?.jenkinsJobs])
+        if (refused) return send(res, 400, { ok: false, error: refused })
         // New names only, as secrets with no value: no locked entry changes, so no password.
-        next.env = await acceptEnv(next.id, next.env, before?.env, { addr: req.socket?.remoteAddress || 'unknown' })
+        next.env = await acceptEnv(next.id, next.env, before?.env, { addr: req.socket?.remoteAddress || 'unknown', namesToFill: true })
+        next.jenkinsHand = handAfter(before, next.jenkinsJobs)
         const entry = await saveRepo(next)
+        recheckSaved(before, entry)
         await refreshEnvFor(entry.id).catch(() => {})
         return send(res, 200, { ok: true, repo: entry.name, repos: await reposView() })
       } catch (err) {
@@ -1087,28 +1201,80 @@ async function route(req, res, next) {
         }
       }
     }
+    // Where a repo stands against the repo standard, for its page (workspaces.md): read off the
+    // mirror, nothing saved. `walk` is its walk test (routines.md).
+    {
+      const m = /^\/api\/catalogue\/([^/]+)\/standard$/.exec(url.pathname)
+      if (m && req.method === 'GET') {
+        const id = decodeURIComponent(m[1])
+        const walk = await walkStatus(id).catch(() => null)
+        try {
+          return send(res, 200, { ok: true, ...(await repoStandard(id)), walk })
+        } catch (err) {
+          return send(res, 200, { ok: false, error: String(err?.message || err), walk })
+        }
+      }
+    }
+    // Run check, from the repo's page: a person's ask, past the plan-window hold.
+    {
+      const m = /^\/api\/catalogue\/([^/]+)\/walk$/.exec(url.pathname)
+      if (m && req.method === 'POST') {
+        const id = decodeURIComponent(m[1])
+        try {
+          const { status, ...answer } = await walkNow(id)
+          return send(res, status || 200, { ...answer, walk: await walkStatus(id) })
+        } catch (err) {
+          return send(res, 400, { ok: false, error: String(err?.message || err) })
+        }
+      }
+    }
+
+    // Judge a commit already on the remote and post its status, for work pushed from outside
+    // Outpost (workspaces-git.md, *The push gate*).
+    {
+      const m = /^\/api\/catalogue\/([^/]+)\/standard-status$/.exec(url.pathname)
+      if (m && req.method === 'POST') {
+        const { sha } = await readJsonBody(req)
+        try {
+          return send(res, 200, { ok: true, ...(await postStandardStatus(decodeURIComponent(m[1]), sha)) })
+        } catch (err) {
+          return send(res, 400, { ok: false, error: String(err?.message || err) })
+        }
+      }
+    }
 
     // ── secrets, environments and the instance's setup (docs/modules/setup.md) ──────────
     if (url.pathname === '/api/secrets' && req.method === 'GET') {
       return send(res, 200, { secrets: await listSecrets() })
     }
     if (url.pathname === '/api/secrets' && req.method === 'POST') {
-      const { action, name, value } = await readJsonBody(req)
+      const { action, name, value, password } = await readJsonBody(req)
       try {
         const n = String(name || '').trim().toLowerCase()
+        await confirmSecretChange(n, { password, addr: req.socket?.remoteAddress || 'unknown' })
+        // A token written over Infisical's login would remove it as surely as DELETE.
+        await keepProviderLogin(n)
         let secret
         if (action === 'generate') secret = await generateKey(n)
         else if (action === 'key') secret = await addKey(n, value)
         else if (action === 'token') secret = await addToken(n, value)
         else return send(res, 400, { ok: false, error: 'action is generate, key or token' })
+        await secretChanged(secret.name)
         return send(res, 200, { ok: true, secret, secrets: await listSecrets() })
       } catch (err) {
-        return send(res, 400, { ok: false, error: String(err?.message || err) })
+        return send(res, err instanceof EnvRefusal ? err.status : 400, { ok: false, error: String(err?.message || err) })
       }
     }
     if (url.pathname === '/api/secrets' && req.method === 'DELETE') {
-      const { name } = await readJsonBody(req)
+      const { name, password } = await readJsonBody(req)
+      try {
+        await confirmSecretChange(String(name || ''), { password, addr: req.socket?.remoteAddress || 'unknown' })
+        await keepProviderLogin(String(name || ''))
+      } catch (err) {
+        return send(res, err instanceof EnvRefusal ? err.status : 400, { ok: false, error: String(err?.message || err) })
+      }
       const removed = await removeSecret(String(name || ''))
+      if (removed) await secretChanged(String(name))
       return send(res, removed ? 200 : 404, { ok: removed, secrets: await listSecrets() })
     }
 
@@ -1125,6 +1291,7 @@ async function route(req, res, next) {
           return send(res, 400, { ok: false, error: `There is no access key named "${key}" — make one for the host, or choose one from the list` })
         }
         const env = await saveEnvironment(body)
+        clearHealth(hostKey(env.name))
         return send(res, 200, { ok: true, environment: env, environments: await listEnvironments() })
       } catch (err) {
         return send(res, 400, { ok: false, error: String(err?.message || err) })
@@ -1133,6 +1300,7 @@ async function route(req, res, next) {
     if (url.pathname === '/api/environments' && req.method === 'DELETE') {
       const { name } = await readJsonBody(req)
       const removed = await deleteEnvironment(String(name || ''))
+      if (removed) clearHealth(hostKey(String(name)))
       return send(res, removed ? 200 : 404, { ok: removed, environments: await listEnvironments() })
     }
     if (url.pathname === '/api/environments/test' && req.method === 'POST') {
@@ -1142,13 +1310,15 @@ async function route(req, res, next) {
     if (url.pathname === '/api/environments/forget' && req.method === 'POST') {
       const { host } = await readJsonBody(req)
       await forgetHost(String(host || ''))
+      clearHealth(...(await listEnvironments()).filter((e) => e.host === host).map((e) => hostKey(e.name)))
       return send(res, 200, { ok: true })
     }
 
     /**
-     * The portable half of a setup: the catalogue and the settings, never the secret store.
-     * Import replaces both whole, so a box set up from an export matches the one it came from
-     * except for the secrets, which are re-entered by hand (setup.md).
+     * The portable half of a setup: the catalogue and the settings, never a value from the secret
+     * store. Import replaces both whole, so a box set up from an export matches the one it came
+     * from except for the typed secrets, which are re-entered by hand. A key a provider keeps
+     * travels as its reference (setup.md).
      */
     if (url.pathname === '/api/setup/export' && req.method === 'GET') {
       return send(res, 200, {
@@ -1157,6 +1327,7 @@ async function route(req, res, next) {
         catalogue: { repos: await listRepos() },
         settings: await readSettings(),
         routines: await exportRoutines(),
+        references: await listRefs(),
       })
     }
     if (url.pathname === '/api/setup/import' && req.method === 'POST') {
@@ -1177,12 +1348,29 @@ async function route(req, res, next) {
           const id = idFor(String(r.id || '').trim() || String(r.name || '').trim() || nameFromUrl(r.url))
           return { r: { ...r, id }, existing: byId.get(id) }
         })
+        // A folder is not a job (integrations-ci.md *A repo's Jenkins jobs*): an import that
+        // adds one to either Jenkins list is refused, as the repo page's save is, before anything
+        // is deleted or a secret moved. A name Jenkins cannot be asked about is saved and named in
+        // the answer: on a new box the Jenkins login arrives with this import, so refusing would
+        // make moving machines impossible.
+        let unchecked = ''
+        for (const s of staged) {
+          const { refused, unasked } = await jenkinsListCheck([s.r.jenkinsJobs, s.r.jenkinsFailureChats, [s.r.prJob]], [s.existing?.jenkinsJobs, s.existing?.jenkinsFailureChats, [s.existing?.prJob]])
+          if (refused) return send(res, 400, { ok: false, error: `${s.r.name || s.r.id}: ${refused}` })
+          unchecked ||= unasked
+        }
         // Repos changing a locked entry first, so a refused password stops the import before any
         // other repo's secrets have moved. The gate itself is `acceptEnv`'s; this only orders.
-        staged.sort((a, b) => Number(touchesLocked(b.r.env, b.existing?.env)) - Number(touchesLocked(a.r.env, a.existing?.env)))
+        const touches = (s) => Number(lockedTouched(s.r.env, s.existing?.env).length > 0)
+        staged.sort((a, b) => touches(b) - touches(a))
         const addr = req.socket?.remoteAddress || 'unknown'
+        const { refs: listed, dropped } = readRefs(body?.references)
+        const { refs, shared } = renameOldRefs(listed, staged.map((s) => s.r))
         try {
-          for (const s of staged) s.r.env = await acceptEnv(s.r.id, Array.isArray(s.r.env) ? s.r.env : [], s.existing?.env, { password: body?.password, addr })
+          // A reference that would point a locked variable elsewhere, asked before `acceptEnv`
+          // writes anything.
+          await confirmSecretChange((await changedRefs(refs)).map((r) => r.name), { password: body?.password, addr })
+          for (const s of staged) s.r.env = await acceptEnv(s.r.id, Array.isArray(s.r.env) ? s.r.env : [], s.existing?.env, { password: body?.password, addr, namesToFill: true })
         } catch (err) {
           if (err instanceof EnvRefusal) return send(res, err.status, { ok: false, error: String(err.message) })
           throw err
@@ -1192,16 +1380,54 @@ async function route(req, res, next) {
           if (s.r.push === 'custom' && was?.steps?.length && was.sentence === String(s.r.pushCustom?.sentence || '').trim()) s.r.pushCustom = was
         }
         for (const r of current) await deleteCatalogueRepo(r.id)
-        for (const s of staged) await saveRepo(s.r)
-        if (body?.settings) await writeSettings(body.settings)
+        // An automatic build that cannot be turned on is imported off, and said: a refusal here
+        // would leave the catalogue half written.
+        const leftOff = []
+        const unmerged = []
+        for (const s of staged) {
+          const saved = await saveRepo(s.r, { had: s.existing, offIfRefused: true })
+          if (s.r.autoImplement === true && !saved.autoImplement) leftOff.push(saved.name)
+          if ((s.r.autoMerge === true && !saved.autoMerge) || (s.r.autoMergeChats === true && !saved.autoMergeChats)) unmerged.push(saved.name)
+          recheckSaved(s.existing, saved)
+        }
+        if (body?.settings) {
+          // An export from before ntfy says nothing of it, which is not a wish to turn it off,
+          // and one from before the GitHub Apps or Infisical nothing of those.
+          const { notify, integrations } = body.settings
+          const mine = await readSettings()
+          const said = notify && Object.hasOwn(notify, 'ntfy')
+          const next = said ? body.settings : { ...body.settings, notify: { ...notify, ntfy: mine.notify.ntfy } }
+          const unsaid = Object.fromEntries(['githubApps', 'infisical'].filter((k) => !integrations?.[k]).map((k) => [k, mine.integrations[k]]))
+          await writeSettings({ ...next, integrations: { ...integrations, ...unsaid } })
+        }
         // An export from before routines carries `schedules`, converted as the migration does.
         if (Array.isArray(body?.routines) || Array.isArray(body?.schedules)) await importRoutines({ routines: body.routines, schedules: body.schedules })
         // The settings may name a Claude credential this store has or lacks: the file sessions
         // read is rewritten to match, never left saying what the old settings said.
         await writeClaudeEnvFile()
+        // After the settings, which say where Infisical is, and after every step that can still
+        // refuse the file: a typed key replaced before a 400 was never named, then or later.
+        const { replaced, kept, failed } = await importRefs(refs)
+        // Every address and credential named may be another now.
+        clearAllHealth()
+        forgetCloudflare()
         // What the import named that this machine does not have, so "add the secrets they
         // name" is a list rather than a hunt (machine.mjs).
-        return send(res, 200, { ok: true, repos: await listRepos(), settings: await readSettings(), routines: await pageRoutines(), missing: await missingOnThisMachine() })
+        const imported = await listRepos()
+        const named = (name) => placeOf(name, imported).what
+        const warning = [
+          replaced.length && `A key entered here was replaced by the file’s reference to Infisical: ${replaced.map(named).join(', ')}`,
+          kept.length && `Left as it was, being saved for another server than the file names: ${kept.map(named).join(', ')}. For the file’s server, paste or pick one under General › Notifications`,
+          dropped.length && `References left out for a bad shape: ${dropped.join(', ')}`,
+          shared.length && `References left out, two variables having been stored as one: ${shared.join(', ')}. Pick the key again for each`,
+          ...failed.map((f) => `${named(f.name)} was not imported: ${f.why}`),
+          unchecked && `Jenkins could not be asked whether the Jenkins lists name a folder (${unchecked}); a folder on a list covers no job in it`,
+          leftOff.length && `Build issues automatically was left off for ${leftOff.join(', ')}: GitHub did not say the repo is not public. Turn it on on the repo's page`,
+          unmerged.length && `Merging approved pull requests was left off for ${unmerged.join(', ')}: it needs the job that tests each pull request, no patterns on the list of held paths, and for chats’ pull requests their review on too`,
+        ]
+          .filter(Boolean)
+          .join('. ')
+        return send(res, 200, { ok: true, repos: imported, settings: await readSettings(), routines: await pageRoutines(), missing: await missingOnThisMachine(), ...(warning ? { warning } : {}) })
       } catch (err) {
         return send(res, 400, { ok: false, error: String(err?.message || err) })
       }
@@ -1221,16 +1447,36 @@ async function route(req, res, next) {
       if (!launcher.canLaunch) return send(res, 400, { ok: false, error: `The ${launcher.name} launcher cannot start sessions` })
       const spec = await readJsonBody(req)
       try {
-        const m = await createWorkspace(spec, { permissionMode: DEFAULT_PERMISSION_MODE })
+        // The first message here is the person's, as a routine's or a failure's is not.
+        const m = await createWorkspace(spec, { permissionMode: DEFAULT_PERMISSION_MODE, personPrompt: true })
         noteRepoUse(m.repos.map((r) => r.id)).catch(() => {})
         return send(res, 200, { ok: true, workspace: m })
       } catch (err) {
         return send(res, 400, { ok: false, error: String(err?.message || err) })
       }
     }
-    const wsMatch = /^\/api\/workspaces\/([a-f0-9]{8})(?:\/(log|push|finish|retry|repos|register|setup|ports|pin|held))?$/.exec(url.pathname)
+    // Chats aging deleted that can be brought back (workspaces.md `restorableWorkspaces`): what
+    // Settings › Storage lists under Deleted lately. The log is read further back than its own
+    // view, since a budget pass writes a `kept` line for every workspace it skips.
+    if (url.pathname === '/api/workspaces/restorable' && req.method === 'GET') {
+      return send(res, 200, { chats: await restorableWorkspaces(await readAgingLog({ limit: 5000 })) })
+    }
+    const wsMatch = /^\/api\/workspaces\/([a-f0-9]{8})(?:\/(log|push|finish|retry|repos|register|setup|ports|pin|held|restore))?$/.exec(url.pathname)
     if (wsMatch) {
       const [, id, sub] = wsMatch
+      // Bring back a deleted chat (workspaces.md `restoreWorkspace`): same id, its conversation
+      // resumed in a fresh checkout. The name is the one aging logged, so the row reads as it did.
+      if (sub === 'restore' && req.method === 'POST') {
+        const launcher = await activeLauncher()
+        if (!launcher.canLaunch) return send(res, 400, { ok: false, error: `The ${launcher.name} launcher cannot start sessions` })
+        const known = (await restorableWorkspaces(await readAgingLog({ limit: 5000 }))).find((c) => c.id === id)
+        try {
+          const m = await restoreWorkspace(id, { name: known?.name || '', permissionMode: DEFAULT_PERMISSION_MODE })
+          return send(res, 200, { ok: true, workspace: m })
+        } catch (err) {
+          return send(res, 400, { ok: false, error: String(err?.message || err) })
+        }
+      }
       if (sub === 'log' && req.method === 'GET') return send(res, 200, { log: await readLog(id) })
       // What a delete would lose, commit by commit and file by file (workspaces-git.md `heldWork`):
       // what Settings › Workspaces shows under each row before anyone presses Delete.
@@ -1278,15 +1524,24 @@ async function route(req, res, next) {
       // added to this chat as `/addRepo` adds one. Only what the card showed is taken, and never
       // over an entry that is there already — a register never edits a repo.
       if (sub === 'register' && req.method === 'POST') {
-        const { repo, said } = await readJsonBody(req)
+        // `autoImplement` is the person's tick on the card, sent beside the entry: the one in
+        // `repo` is never read, so nothing that wrote the entry can turn it on.
+        const { repo, said, autoImplement } = await readJsonBody(req)
         try {
           const r = repo && typeof repo === 'object' ? repo : {}
-          const body = { name: r.name, url: r.url, baseBranch: r.baseBranch, auth: r.auth, setup: r.setup, ports: r.ports, packages: r.packages, ...(Array.isArray(r.jenkinsJobs) ? { jenkinsJobs: r.jenkinsJobs } : {}), ...(Array.isArray(r.tools) ? { tools: r.tools } : {}) }
+          const body = { name: r.name, url: r.url, baseBranch: r.baseBranch, auth: r.auth, setup: r.setup, ports: r.ports, packages: r.packages, autoImplement: autoImplement === true, ...(Array.isArray(r.jenkinsJobs) ? { jenkinsJobs: r.jenkinsJobs } : {}), ...(Array.isArray(r.tools) ? { tools: r.tools } : {}) }
+          // The card's jobs came from the scan, but the request is what is saved.
+          const refused = await jenkinsListRefusal([body.jenkinsJobs])
+          if (refused) return send(res, 400, { ok: false, error: refused })
           const repoId = idFor(String(body.name || '').trim() || nameFromUrl(body.url))
           await addableChat(id)
           if (await repoById(repoId)) return send(res, 409, { ok: false, error: `${repoId} is in Settings › Repos already — /addRepo ${repoId} adds it` })
-          body.env = await acceptEnv(repoId, Array.isArray(r.env) ? r.env : [], [], { addr: req.socket?.remoteAddress || 'unknown' })
+          const noAuto = await autoImplementRefused(body)
+          if (noAuto) return send(res, 400, { ok: false, error: noAuto })
+          body.env = await acceptEnv(repoId, Array.isArray(r.env) ? r.env : [], [], { addr: req.socket?.remoteAddress || 'unknown', namesToFill: true })
           const entry = await saveRepo(body)
+          // Measured again here rather than taken from the card: the request is not a reading.
+          await refreshStandard(entry.id).catch(() => {})
           const added = await addRepo(id, { repo: entry.id, notify: true, said: String(said || '') })
           return send(res, 200, { ...added, repos: await reposView() })
         } catch (err) {
@@ -1371,6 +1626,17 @@ async function route(req, res, next) {
     if (url.pathname === '/api/integrations' && req.method === 'GET') {
       return send(res, 200, { integrations: await allIntegrations() })
     }
+    // What a form's *Provider* menus list: the provider's projects, or with `project` that one's
+    // keys by folder and name. Names only, never a value, and no chat has a tool for it.
+    if (url.pathname === '/api/providers/keys' && req.method === 'GET') {
+      try {
+        const from = await providerOf(url.searchParams.get('provider'))
+        const project = url.searchParams.get('project')
+        return send(res, 200, { ok: true, ...(project ? { keys: await from.keys({ project }) } : { projects: await from.projects() }) })
+      } catch (err) {
+        return send(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+    }
     // Claude's sign-in has its own shape — a pasted credential whose kind is read off its
     // prefix — so it is its own route rather than one more `which` (claude-auth.mjs).
     if (url.pathname === '/api/integrations/claude' && req.method === 'PUT') {
@@ -1392,6 +1658,24 @@ async function route(req, res, next) {
       const r = await finishClaudeSignIn((await readJsonBody(req))?.code)
       return send(res, 200, r.ok ? { ok: true, integrations: await allIntegrations() } : r)
     }
+    // Connect Monarch (monarch/client.mjs): the link to Monarch's approval page answered here, the
+    // address it lands on posted back, the tokens it is exchanged for kept in the store and never
+    // sent to the page.
+    if (url.pathname === '/api/integrations/monarch/signin' && req.method === 'POST') {
+      return send(res, 200, await startMonarchSignIn())
+    }
+    if (url.pathname === '/api/integrations/monarch/signin/code' && req.method === 'POST') {
+      const r = await finishMonarchSignIn((await readJsonBody(req))?.code)
+      return send(res, 200, r.ok ? { ok: true, integrations: await allIntegrations() } : r)
+    }
+    // Connect Google (google/client.mjs) the same way, with the client the owner made.
+    if (url.pathname === '/api/integrations/google/signin' && req.method === 'POST') {
+      return send(res, 200, await startGoogleSignIn())
+    }
+    if (url.pathname === '/api/integrations/google/signin/code' && req.method === 'POST') {
+      const r = await finishGoogleSignIn((await readJsonBody(req))?.code)
+      return send(res, 200, r.ok ? { ok: true, integrations: await allIntegrations() } : r)
+    }
     // What this machine has for chats and what it lacks (machine.mjs): About this machine.
     if (url.pathname === '/api/machine' && req.method === 'GET') {
       return send(res, 200, { ...(await machineChecks()), missing: await missingOnThisMachine() })
@@ -1409,9 +1693,29 @@ async function route(req, res, next) {
           return send(res, 400, { ok: false, error: String(err?.message || err) })
         }
       }
-      // The old whole-object shape never carried Claude's sign-in: keep what is saved.
-      await saveIntegrations({ ...body, claude: (await readSettings()).integrations.claude })
+      // The old whole-object shape never carried Claude's sign-in, Home Assistant, Monarch, Google, Cloudflare or Infisical: keep what is saved.
+      const saved = (await readSettings()).integrations
+      await saveIntegrations({ ...body, claude: saved.claude, homeassistant: body?.homeassistant ?? saved.homeassistant, monarch: saved.monarch, google: saved.google, cloudflare: saved.cloudflare, githubApps: saved.githubApps, infisical: saved.infisical })
+      clearHealth('github', 'jenkins', 'homeassistant')
       return send(res, 200, { ok: true, integrations: await allIntegrations() })
+    }
+    // Outpost's GitHub Apps (github-apps.mjs): the manifest to post to GitHub, the code it sends
+    // the browser back with traded for the app, a new key for one, its Test and Remove. All behind the gate: the
+    // returning browser carries no credential, so the page posts the code with its own.
+    if (url.pathname.startsWith('/api/integrations/github-app/') && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const step = url.pathname.slice('/api/integrations/github-app/'.length)
+      try {
+        const app = String(body?.app || '')
+        if (step === 'manifest') return send(res, 200, { ok: true, ...(await beginGithubApp(app, { origin: body?.origin })) })
+        if (step === 'convert') return send(res, 200, { ok: true, ...(await finishGithubApp({ code: body?.code, state: body?.state })), integrations: await allIntegrations() })
+        if (step === 'key') return send(res, 200, { ok: true, ...(await setGithubAppKey(app, body?.key)), integrations: await allIntegrations() })
+        if (step === 'test') return send(res, 200, await testGithubApp(app, { repos: (await listRepos()).map((r) => githubRepoOf(r.url)).filter(Boolean) }))
+        if (step === 'remove') return send(res, 200, { ok: true, ...(await removeGithubApp(app)), integrations: await allIntegrations() })
+      } catch (err) {
+        return send(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+      return send(res, 404, { ok: false, error: 'No such step' })
     }
     // Jenkins's notify token, made here and answered this once (setup.md); no endpoint ever
     // reads it again.
@@ -1428,12 +1732,39 @@ async function route(req, res, next) {
         return send(res, 200, { ok: false, error: String(err?.message || err), jobs: [] })
       }
     }
+    // Each job's level, whether chats may start it (integrations-ci-levels.md). Set here by the
+    // owner alone: no tool does.
+    if (url.pathname === '/api/jenkins/levels' && req.method === 'GET') {
+      try {
+        const job = url.searchParams.get('job')
+        return send(res, 200, { ok: true, ...(job ? { row: await levelRow(job) } : await levelRows({ look: url.searchParams.get('look') === '1' })) })
+      } catch (err) {
+        return send(res, 200, { ok: false, error: String(err?.message || err), jobs: [] })
+      }
+    }
+    if (url.pathname === '/api/jenkins/levels' && req.method === 'PUT') {
+      try {
+        const body = await readJsonBody(req)
+        if (body?.move) {
+          await answerMove(body)
+          return send(res, 200, { ok: true, row: await levelRow(body.job) })
+        }
+        return send(res, 200, { ok: true, row: await saveLevel(body) })
+      } catch (err) {
+        return send(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+    }
     if (url.pathname === '/api/integrations/test' && req.method === 'POST') {
       const { which } = await readJsonBody(req)
-      if (which === 'github') return send(res, 200, await testGithub())
+      if (which === 'github') return send(res, 200, await testGithub({ repos: listRepos }))
       if (which === 'jenkins') return send(res, 200, await testJenkins())
       if (which === 'claude') return send(res, 200, await testClaude())
-      return send(res, 400, { ok: false, error: 'which is github, jenkins or claude' })
+      if (which === 'homeassistant') return send(res, 200, await testHomeAssistant())
+      if (which === 'cloudflare') return send(res, 200, await testCloudflare())
+      if (which === 'infisical') return send(res, 200, await testInfisical())
+      if (which === 'monarch') return send(res, 200, { ...(await testMonarch()), integrations: await allIntegrations() })
+      if (which === 'google') return send(res, 200, { ...(await testGoogle()), integrations: await allIntegrations() })
+      return send(res, 400, { ok: false, error: 'which is github, jenkins, homeassistant, monarch, google, cloudflare, infisical or claude' })
     }
 
     // ── aging (docs/modules/aging.md) ───────────────────────────────────────────────────
@@ -1458,6 +1789,15 @@ async function route(req, res, next) {
     }
     if (url.pathname === '/api/context-limits' && req.method === 'PUT') {
       return send(res, 200, { ok: true, limits: await saveContextLimits(await readJsonBody(req)) })
+    }
+
+    // ── the plan limits what Outpost starts by itself waits at (docs/modules/lane.md) ───
+    // The page's alone: no session tool reads or writes them.
+    if (url.pathname === '/api/plan-limits' && req.method === 'GET') {
+      return send(res, 200, { ok: true, limits: await readPlanLimits() })
+    }
+    if (url.pathname === '/api/plan-limits' && req.method === 'PUT') {
+      return send(res, 200, { ok: true, limits: await savePlanLimits(await readJsonBody(req)) })
     }
 
     // ── the page's look (docs/modules/ui.md) ─────────────────────────────────────────────
@@ -1563,6 +1903,39 @@ async function route(req, res, next) {
     const logMatch = /^\/api\/routines\/([a-f0-9]{8})\/runs\/([a-f0-9]{8})\/log$/.exec(url.pathname)
     if (logMatch && req.method === 'GET') {
       return send(res, 200, { events: await runLogOf(logMatch[1], logMatch[2]) })
+    }
+
+    // ── the agent lane's page (docs/modules/lane.md, *The page*) ────────────────────────
+    if (url.pathname === '/api/builds' && req.method === 'GET') {
+      return send(res, 200, await readBuilds({ roster: fullRoster, tokens: tokensOf }))
+    }
+    if (url.pathname === '/api/builds/thread' && req.method === 'GET') {
+      const { status, body } = await runThread(url.searchParams.get('runId') || '', { roster: fullRoster })
+      return send(res, status, body)
+    }
+    if (url.pathname === '/api/builds/stop' && req.method === 'POST') {
+      const { runId } = await readJsonBody(req)
+      const { status, body } = await stopShown(String(runId || ''))
+      return send(res, status, body)
+    }
+    if (url.pathname === '/api/builds/take-over' && req.method === 'POST') {
+      const { runId } = await readJsonBody(req)
+      const { status, body } = await takeOverShown(String(runId || ''))
+      return send(res, status, body)
+    }
+    if (url.pathname === '/api/builds/pause' && req.method === 'PUT') {
+      const { status, body } = await setPause((await readJsonBody(req)) || {})
+      return send(res, status, body)
+    }
+    if (url.pathname === '/api/builds/resume-merging' && req.method === 'POST') {
+      const { repo } = await readJsonBody(req)
+      const { status, body } = await resumeShown(String(repo || ''))
+      return send(res, status, body)
+    }
+    if (url.pathname === '/api/builds/check' && req.method === 'POST') {
+      const { repo } = await readJsonBody(req)
+      const { status, body } = await checkNow(String(repo || ''))
+      return send(res, status, body)
     }
 
     if (url.pathname === '/api/harnesses' && req.method === 'GET') {
@@ -1809,11 +2182,20 @@ async function route(req, res, next) {
         if (!(await fsp.stat(abs).catch(() => null))?.isFile()) return send(res, 400, { ok: false, error: 'An attachment is missing on disk' })
         ok.push(abs)
       }
-      // A chat's first message carries the setup note held for it (workspaces.md).
-      const msg = await personMessage(sessionIdOf(harness, ref), text)
+      // A chat's first message carries the setup note held for it (workspaces.md), any message
+      // the asides answered since the last one (launchers.md *Asides*), and one sent while the
+      // turn runs a line asking for a reply (*A message sent mid-turn*), all in one lead block.
+      const sessionId = sessionIdOf(harness, ref)
+      const msg = await personMessage(sessionId, text)
+      const asides = await heldAsides(sessionId).catch(() => [])
+      const midTurn = midTurnLead((await hookStates()).get(sessionId))
+      const lead = [msg?.lead || '', asideLead(asides), midTurn].filter(Boolean).join('\n')
       // `resume`: a chat whose session aging ended is brought back by the message (launchers.md).
-      const result = await launcher.sendPrompt({ harness, ref }, text, { files: ok, lead: msg?.lead || '', resume: true })
+      // `person`: the person's own message, which a Home Assistant change is checked against
+      // (integrations-homeassistant.md); nothing else Outpost sends carries it.
+      const result = await launcher.sendPrompt({ harness, ref }, text, { files: ok, lead, resume: true, person: true })
       if (result.ok && msg) await msg.commit().catch(() => {})
+      if (result.ok && asides.length) await markTold(sessionId, asides.map((a) => a.id)).catch(() => {})
       // The person is back: an away mark on this chat is taken down (handoff.md).
       if (result.ok) await clearAway(sessionIdOf(harness, ref)).catch(() => {})
       return send(res, result.ok ? 200 : 400, result)
@@ -1843,12 +2225,17 @@ async function route(req, res, next) {
      * stale answers nothing.
      */
     if (url.pathname === '/api/respond' && req.method === 'POST') {
-      const { harness, ref, answer, option, expect, id } = await readJsonBody(req)
-      // Two kinds of answer. `answer` is the verb for a permission dialog; `option` is a row
-      // number off a question the session asked, carrying the label the page showed so the
-      // launcher can refuse if the session has moved on to a different question since.
-      if (option === undefined && !['allow', 'always', 'deny'].includes(answer)) {
-        return send(res, 400, { ok: false, error: 'answer must be allow, always or deny, or option must be a row number' })
+      const { harness, ref, answer, option, expect, id, text } = await readJsonBody(req)
+      // Three kinds of answer. `answer` is the verb for a permission dialog, or `deny` to skip
+      // a question; `option` is a row number off a question the session asked, carrying the
+      // label the page showed so the launcher can refuse if the session has moved on to a
+      // different question since; `text` is the person's own answer to that question.
+      const written = typeof text === 'string' && text.trim() ? text : undefined
+      if (written !== undefined && written.length > TEXT_ANSWER_MAX) {
+        return send(res, 400, { ok: false, error: `A written answer is at most ${TEXT_ANSWER_MAX} characters; send the rest as a message` })
+      }
+      if (option === undefined && written === undefined && !['allow', 'always', 'deny'].includes(answer)) {
+        return send(res, 400, { ok: false, error: 'answer must be allow, always or deny, option a row number, or text an answer' })
       }
       if (option !== undefined && !/^\d{1,2}$/.test(String(option))) {
         return send(res, 400, { ok: false, error: 'option must be a row number' })
@@ -1856,11 +2243,11 @@ async function route(req, res, next) {
       const launcher = await activeLauncher()
       // `id` is the request the page drew; the launcher refuses when another has taken its
       // place at the head of the queue since.
-      const result = await launcher.answerPrompt({ harness, ref }, answer, { option, expect, id: typeof id === 'string' ? id : '' })
+      const result = await launcher.answerPrompt({ harness, ref }, answer, { option, expect, text: written, id: typeof id === 'string' ? id : '' })
       // A deny puts the session back at its prompt and no hook will say so. Picking an option
       // does not: the session carries straight on and its own hooks report that. Nor does a
       // deny with more requests standing behind it: the session is still waiting on those.
-      if (result.ok && option === undefined && answer === 'deny' && !result.more) await noteIdle(harness, ref)
+      if (result.ok && option === undefined && written === undefined && answer === 'deny' && !result.more) await noteIdle(harness, ref)
       return send(res, result.ok ? 200 : 400, result)
     }
 
@@ -1892,6 +2279,22 @@ async function route(req, res, next) {
       }
       await noteIdle(harness, ref)
       return send(res, 200, { ...result, agents, commands })
+    }
+
+    /**
+     * An aside: a question answered beside the session's turn without interrupting it, held for
+     * the person's next message (launchers.md *Asides*). Answered when the answer is in, which is
+     * seconds; a session that is not running is a 409 — an aside never wakes one.
+     */
+    if (url.pathname === '/api/aside' && req.method === 'POST') {
+      const { harness, ref, question } = await readJsonBody(req)
+      const result = await askAside(sessionIdOf(harness, ref), question)
+      return send(res, result.ok ? 200 : result.refused ? 409 : 400, result)
+    }
+    /** A chat's asides, oldest first, for the log to draw where each was asked. */
+    if (url.pathname === '/api/asides' && req.method === 'POST') {
+      const { harness, ref } = await readJsonBody(req)
+      return send(res, 200, { ok: true, asides: await listAsides(sessionIdOf(harness, ref)) })
     }
 
     /**
@@ -2060,12 +2463,12 @@ async function route(req, res, next) {
         const mins = Math.ceil(gate.retryAfterMs / 60000)
         return send(res, 429, { ok: false, error: `Too many attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'}.` })
       }
+      // Counted before the body is read, as login is: requests held open must not all pass the gate.
+      noteFailedLogin(addr)
       const { current, password } = await readJsonBody(req)
       const user = configuredUser()
       // 403 rather than 401: a wrong current password is not a lapsed session, and a 401
       // would send the page to its login form.
-      // Counted before the check, as login is: parallel guesses must not all pass the gate.
-      noteFailedLogin(addr)
       if (!(await verifyLoginAsync(user, String(current ?? '')))) {
         return send(res, 403, { ok: false, error: 'That is not the current password' })
       }
@@ -2081,23 +2484,57 @@ async function route(req, res, next) {
      * Where a stall goes when nobody is looking at the page.
      *
      * The GET never returns the webhook URL — only whether one is set and the last six
-     * characters, enough to tell two apart. Anyone on the LAN who can open the dashboard can
+     * characters, enough to tell two apart, or for a key a provider keeps, where it is read from. Anyone on the LAN who can open the dashboard can
      * call this, and a webhook URL is a credential: holding it means posting into that
-     * channel as you. So it goes in and never comes back out (resilience.md).
+     * channel as you. So it goes in and never comes back out (resilience.md), as
+     * does ntfy's access token, of which this says only that there is one.
      */
     if (url.pathname === '/api/notify' && req.method === 'GET') {
       return send(res, 200, await notifySettings())
     }
 
     if (url.pathname === '/api/notify' && req.method === 'PUT') {
-      const { discordWebhook, onRestart } = await readJsonBody(req)
-      const result = await saveNotifySettings({ discordWebhook, onRestart })
+      const { discordWebhook, discordRef, ntfy, onRestart } = await readJsonBody(req)
+      const result = await saveNotifySettings({ discordWebhook, discordRef, ntfy, onRestart })
       return send(res, result.ok ? 200 : 400, result)
     }
 
     if (url.pathname === '/api/notify/test' && req.method === 'POST') {
       const result = await testNotify()
       return send(res, result.ok ? 200 : 400, result)
+    }
+
+    /**
+     * The person's memory (integrations.md, *The person's memory*): the profile every chat
+     * starts with, and the topics a chat loads when it needs one. Settings reads and edits
+     * them; a save names the version it was made from, so a chat's save in between is not
+     * overwritten from a page left open.
+     */
+    if (url.pathname === '/api/memory' && req.method === 'GET') {
+      return send(res, 200, { profile: { ...(await readProfile()), default: DEFAULT_PROFILE, max: PROFILE_MAX }, topics: await listTopics(), limits: { topic: TOPIC_MAX, description: DESCRIPTION_MAX } })
+    }
+    if (url.pathname === '/api/memory/profile' && req.method === 'PUT') {
+      const { text, base, reset } = await readJsonBody(req)
+      try {
+        return send(res, 200, { ok: true, profile: await saveProfile({ text: String(text ?? ''), base: String(base || ''), reset: reset === true }) })
+      } catch (err) {
+        return send(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+    }
+    if (url.pathname === '/api/memory/topic' && req.method === 'GET') {
+      const topic = await readTopic(url.searchParams.get('name') || '')
+      return topic ? send(res, 200, { topic }) : send(res, 404, { error: 'No such topic' })
+    }
+    if (url.pathname === '/api/memory/topic' && req.method === 'PUT') {
+      const { name, text, description, base } = await readJsonBody(req)
+      try {
+        return send(res, 200, { ok: true, topic: await saveTopic(String(name || ''), { text: String(text ?? ''), description: String(description ?? ''), base: String(base || ''), by: 'Settings' }) })
+      } catch (err) {
+        return send(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+    }
+    if (url.pathname === '/api/memory/topic' && req.method === 'DELETE') {
+      return send(res, 200, { ok: true, deleted: await deleteTopic(url.searchParams.get('name') || '') })
     }
 
     /**

@@ -26,7 +26,7 @@ test('a card’s steps, which carry no next, run one after the other to done', (
 
 test('a step’s own next is followed, and a routine with no gate has none drawn', () => {
   const r = {
-    when: 'Weekdays at 4:15 PM',
+    when: 'Weekdays at 9:00 AM',
     gate: null,
     steps: [
       { id: 's1', title: 'Check', next: [{ to: 'end:done', label: 'clean' }, { to: 'end:needs-you', label: 'unsure' }] },
@@ -169,7 +169,7 @@ test('a box is as tall as its measured text, never less than its least height, a
 
 test('every edge ends in an arrowhead on its box', () => {
   const r = {
-    when: 'Weekdays at 4:15 PM',
+    when: 'Weekdays at 9:00 AM',
     gate: null,
     steps: [
       { id: 'a', title: 'A', next: [{ to: 'b' }] },

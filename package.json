@@ -27,8 +27,9 @@
     "tokens:report": "node tools/token-report.mjs",
     "typecheck": "tsc --noEmit",
     "check:names": "node scripts/check-names.mjs",
-    "test": "node --test --test-reporter=spec --experimental-test-module-mocks 'test/*.test.mjs'",
-    "check": "yarn typecheck && yarn check:names --strict && yarn test && yarn build"
+    "check:standard": "node scripts/check-standard.mjs",
+    "test": "node --test --test-reporter=spec --experimental-test-module-mocks 'test/**/*.test.mjs'",
+    "check": "yarn typecheck && yarn check:standard --strict && yarn check:names --strict && yarn test && yarn build"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.1",

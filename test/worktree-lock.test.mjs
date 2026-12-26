@@ -110,3 +110,18 @@ test('the sweep locks an unlocked checkout, frees an orphan, and leaves a held o
   const again = await g.sweepMirror(mirror, { root, keep: async (id) => id === 'c3' })
   assert.deepEqual([again.locked, again.freed], [[], []])
 })
+
+// Root reads through any mode, so the folder cannot be hidden from it this way.
+test('the sweep keeps the entry of a checkout it cannot look at, even with no workspace holding it', { skip: process.getuid?.() === 0 }, async () => {
+  const dir = await checkout('d1')
+  const ws = path.join(root, 'd1')
+  fs.chmodSync(ws, 0o000)
+  try {
+    const r = await g.sweepMirror(mirror, { root, keep: async () => false })
+    assert.ok(!r.freed.includes(dir))
+    assert.ok(entries().includes(dir))
+  } finally {
+    fs.chmodSync(ws, 0o755)
+  }
+  assert.equal((await g.worktreeStatus(dir, 'main', '')).clean, true)
+})

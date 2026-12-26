@@ -1,7 +1,8 @@
 /**
  * Settings → Storage and aging: what the disk holds, the three numbers, and Run the pass now.
  */
-import { fetchAging, runAgingNow, saveAging } from '../../api.js'
+import { fetchAging, fetchRestorable, restoreChat, runAgingNow, saveAging } from '../../api.js'
+import { escape } from './escape.js'
 import { when } from '../when.js'
 
 /** The disk's rows, by the field of `/api/aging` each shows; drawn with spinners until the `du` answers. */
@@ -12,6 +13,25 @@ const DISK = [
 ]
 const SPIN = '<span class="spin" role="status" aria-label="Measuring"></span>'
 const diskRows = (cell) => DISK.map(([key, label]) => `<div class="kv"><span>${label}</span><b>${cell(key)}</b></div>`).join('')
+/** Under a sparse image's free space this low, the disk can fill under the store (aging.md `storeView`). */
+const HOST_FREE_WARN = 15 * 1073741824
+
+/**
+ * How a chat's datasets are made (workspaces-data.md, *Clones*), and for a store the person
+ * made, how full it is and how much the disk under its image has left.
+ */
+function storeRows(store, gb) {
+  if (!store) return ''
+  const row = (label, value, bad = false) => `<div class="kv"><span>${label}</span><b${bad ? ' class="bad"' : ''}>${value}</b></div>`
+  if (!store.ready) return row('Workspace store', escape(store.why), true)
+  const rows = [row('Datasets', store.mode === 'clone' ? `cloned per chat · shared copies ${gb(store.basesBytes || 0)}` : 'copied whole per chat')]
+  if (store.filesystem) rows.push(row('Store', `${gb(store.filesystem.usedBytes)} of ${gb(store.filesystem.totalBytes)}`))
+  if (store.expected) {
+    const low = store.hostFreeBytes < HOST_FREE_WARN
+    rows.push(row('Free under the store', low ? `${gb(store.hostFreeBytes)}: the store can fill this disk; lower the budget or free space` : gb(store.hostFreeBytes), low))
+  }
+  return rows.join('')
+}
 
 export const html = `
         <section class="group" id="g-aging">
@@ -24,6 +44,7 @@ export const html = `
             <div class="row"><button class="btn primary" type="submit" disabled>Save</button><button class="btn ghost" type="button" data-aging="run" disabled>Run the pass now</button></div>
             <div class="state aging-state" data-state="off"></div>
           </form>
+          <div class="aging-restorable"></div>
         </section>`
 
 export const methods = {
@@ -47,6 +68,26 @@ export const methods = {
       .catch(() => {
         this.$('.disk').innerHTML = diskRows(() => 'Not measured')
       })
+    this._loadRestorable()
+  },
+
+  /**
+   * Deleted lately: chats aging deleted whose conversation is still on disk, each with Bring
+   * back (workspaces.md `restoreWorkspace`). Nothing is drawn when there are none, or when the
+   * list cannot be read — the group is about the numbers, and an error here would crowd them.
+   */
+  _loadRestorable() {
+    const box = this.$('.aging-restorable')
+    fetchRestorable()
+      .then(({ chats = [] }) => {
+        box.innerHTML = chats.length
+          ? `<h4>Deleted lately</h4><p class="lede">Deleted by aging, their conversations still on disk. Bring back makes a fresh checkout under the same chat and carries the conversation on; it comes back pinned.</p>` +
+            chats.map((c) => `<div class="kv"><span>${escape(c.name || c.id)} <small>${c.event === 'budget' ? 'disk budget' : 'deleted'} ${when(c.at)}</small></span><button class="btn ghost" type="button" data-restore="${escape(c.id)}">Bring back</button></div>`).join('')
+          : ''
+      })
+      .catch(() => {
+        box.innerHTML = ''
+      })
   },
 
   /** The form and the last pass; the sizes are `_agingSizes`, so a late `du` cannot overwrite a field being typed in. */
@@ -63,7 +104,7 @@ export const methods = {
 
   _agingSizes(status) {
     const gb = (b) => `${(b / 1073741824).toFixed(b > 10737418240 ? 0 : 1)} GB`
-    this.$('.disk').innerHTML = diskRows((key) => gb(status[key] || 0))
+    this.$('.disk').innerHTML = diskRows((key) => gb(status[key] || 0)) + storeRows(status.store, gb)
     if (status.lastTickAt) this.$('.aging-last').innerHTML = `<div class="kv"><span>Last pass</span><b>${when(status.lastTickAt)}</b></div>`
   },
 
@@ -108,6 +149,19 @@ export const methods = {
         say(err.message || 'The pass did not run', 'err')
       }
       this.loadAging()
+    })
+    this.$('.aging-restorable').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-restore]')
+      if (!btn) return
+      btn.disabled = true
+      btn.textContent = 'Bringing back…'
+      try {
+        await restoreChat(btn.dataset.restore)
+        this.onToast('Bringing the chat back — it appears in Chats once its checkout is ready')
+      } catch (err) {
+        this.onToast(err.message || 'Could not bring that chat back')
+      }
+      this._loadRestorable()
     })
   },
 }

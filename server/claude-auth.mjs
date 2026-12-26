@@ -28,8 +28,17 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { readSettings, saveIntegrations } from './config.mjs'
 import { SECRETS_DIR, addToken, listSecrets, removeSecret, tokenValue } from './secrets/index.mjs'
+import { clearHealth, clearedAt, watch } from './integration-health.mjs'
 
 export const CLAUDE_BIN = process.env.OUTPOST_CLAUDE_BIN || 'claude'
+/**
+ * What every `claude -p` Outpost runs on this machine itself starts with (integrations-hosts.md):
+ * no tools, and nothing the person's `~/.claude` holds, since a chat can write there. Safe mode
+ * leaves out hooks and CLAUDE.md, and still runs the settings' `apiKeyHelper` and takes their
+ * `env`; naming no setting source leaves those out (CLI 2.1.356, 2026-12-26). `--tools` takes
+ * every word after it, so it is never last.
+ */
+export const HOST_RUN = Object.freeze(['-p', '--tools', '', '--safe-mode', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence', '--permission-prompts', 'none'])
 const SECRET = 'claude'
 /** Read by every session unit at its start (`EnvironmentFile=-`, so a missing one is no error). */
 export const CLAUDE_ENV_FILE = path.join(SECRETS_DIR, 'claude.env')
@@ -106,8 +115,31 @@ export async function saveClaudeAuth({ token = '', clear = false } = {}) {
     await saveIntegrations({ ...integrations, claude: { secret: SECRET, kind } })
   }
   await writeClaudeEnvFile()
+  clearHealth('claude')
   return claudeAuthView()
 }
+
+/**
+ * A chat's turn finished, or died `authentication_failed`: what that says of the saved sign-in.
+ * Only a chat that uses it counts. `startedAt` answers when the chat's process started, or
+ * nothing for a session Outpost did not start, which runs on this machine's own login; a process
+ * from before the last save still holds what was replaced.
+ */
+export async function noteChatTurn(failure, startedAt) {
+  if (failure && failure !== 'authentication_failed') return
+  const note = watch('claude')
+  const env = await claudeEnv()
+  if (!Object.keys(env).length) return
+  const started = await startedAt()
+  if (!started || started < clearedAt('claude')) return
+  if (failure) note.failed('refused')
+  else note.worked()
+}
+
+/** What a failed Test's words say of the sign-in: a refusal, no way there, or nothing. */
+const TEST_REFUSED = /\b401\b|authentication_error|authentication_failed|failed to authenticate|invalid (api key|x-api-key|bearer token)|oauth (access )?token (has )?(expired|been revoked)|token (has )?expired|please run \/login/i
+const TEST_UNREACHED = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|connection error|unable to connect|fetch failed/i
+export const claudeTestFailure = (said) => (TEST_REFUSED.test(said) ? 'refused' : TEST_UNREACHED.test(said) ? 'unreachable' : '')
 
 // ── Sign in with Claude: `claude setup-token`, driven from the page ─────────────────────
 
@@ -157,11 +189,15 @@ function waitFor(test, ms) {
  * in: the owner opens it, signs in to their Claude account, and is shown a code
  * (`finishClaudeSignIn`). Nothing is opened on this machine (`BROWSER` is a no-op), and the
  * terminal is wide so the link and the token each come out on one line.
+ *
+ * `setup-token` runs no hook and takes no flag of its own, but it does take the settings' `env`: a
+ * `BROWSER` a chat wrote there was run on this machine. The CLI's own flag, before the subcommand,
+ * leaves the settings out.
  */
 export async function startClaudeSignIn() {
   endSignIn()
   const env = { HOME: process.env.HOME || '', PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin', TERM: 'xterm-256color', BROWSER: 'true', DISABLE_AUTOUPDATER: '1', LANG: process.env.LANG || 'C.UTF-8' }
-  const child = spawn('python3', [TERMINAL, '50', '1000', CLAUDE_BIN, 'setup-token'], { env, cwd: SECRETS_DIR, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] })
+  const child = spawn('python3', [TERMINAL, '50', '1000', CLAUDE_BIN, '--setting-sources', '', 'setup-token'], { env, cwd: SECRETS_DIR, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] })
   signin = { child, out: '', closed: false, timer: setTimeout(endSignIn, SIGNIN_TTL_MS) }
   const s = signin
   child.stdout.on('data', (d) => (s.out += d))
@@ -240,7 +276,10 @@ export async function finishClaudeSignIn(code) {
  * Haiku and one word, so a Test costs next to nothing.
  */
 export async function testClaude() {
+  const note = watch('claude')
   const env = await claudeEnv()
+  // With nothing saved the Test tries this machine's own login, which is not the integration.
+  const saved = Object.keys(env).length > 0
   const via = env.CLAUDE_CODE_OAUTH_TOKEN ? 'the subscription token' : env.ANTHROPIC_API_KEY ? 'the API key' : "this machine's own Claude login"
   // The host's own key or token must not stand in for the one under test.
   const base = { ...process.env }
@@ -251,7 +290,7 @@ export async function testClaude() {
     let err = ''
     let child
     try {
-      child = spawn(CLAUDE_BIN, ['-p', 'Answer with the single word OK.', '--model', 'haiku', '--output-format', 'text'], {
+      child = spawn(CLAUDE_BIN, [...HOST_RUN, 'Answer with the single word OK.', '--model', 'haiku', '--output-format', 'text'], {
         cwd: SECRETS_DIR,
         env: { ...base, ...env, DISABLE_AUTOUPDATER: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -260,7 +299,11 @@ export async function testClaude() {
       resolve({ ok: false, via, error: String(e?.message || e) })
       return
     }
-    const timer = setTimeout(() => child.kill('SIGKILL'), 90000)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGKILL')
+    }, 90000)
     child.stdout.on('data', (d) => (out += d))
     child.stderr.on('data', (d) => (err += d))
     child.on('error', (e) => {
@@ -270,8 +313,13 @@ export async function testClaude() {
     child.on('close', (code) => {
       clearTimeout(timer)
       const said = out.trim()
-      if (code === 0 && said) resolve({ ok: true, via, answer: said.slice(0, 80) })
-      else resolve({ ok: false, via, error: (err.trim() || said || `claude exited ${code}`).split('\n').slice(-2).join(' ').slice(0, 300) })
+      if (code === 0 && said) {
+        if (saved) note.worked()
+        resolve({ ok: true, via, answer: said.slice(0, 80) })
+      } else {
+        if (saved) note.failed(timedOut ? 'unreachable' : claudeTestFailure(`${err}\n${said}`), timedOut ? 'TimeoutError' : undefined)
+        resolve({ ok: false, via, error: (err.trim() || said || `claude exited ${code}`).split('\n').slice(-2).join(' ').slice(0, 300) })
+      }
     })
   })
 }

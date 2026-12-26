@@ -63,6 +63,48 @@ test('strict status: a branch with no upstream and no commits of its own is push
   assert.deepEqual([s.remoteBranch, s.pushed], [true, true], 'measured against origin/w-s1 once pushed')
 })
 
+test('the remote has the work wherever it has it: the commit given, another branch, or the same changes rebased', async () => {
+  const commit = (dir, file, text = file) => {
+    fs.writeFileSync(path.join(dir, file), text + '\n')
+    sh(['add', file], dir)
+    sh(['commit', '-qm', file], dir)
+    return sh(['rev-parse', 'HEAD'], dir).trim()
+  }
+  const has = (dir, opts) => g.remoteHasWork(dir, opts)
+  // A stack: `low`, and `up` on it. A review of `up` has `low` as its base.
+  const { checkout } = await workspace('h1')
+  await g.startWorkBranch(checkout, 'main', 'low', { clean: true })
+  commit(checkout, 'low.txt')
+  await g.pushBranch(checkout, 'low')
+  sh(['switch', '-qc', 'up'], checkout)
+  const top = commit(checkout, 'up.txt')
+  assert.equal(await has(checkout, { bases: ['low', 'main'] }), false, 'on no branch of the remote')
+  assert.equal(await has(checkout, { given: top }), true, 'the commit it was made at')
+  await g.pushBranch(checkout, 'up')
+  assert.equal((await g.worktreeStatus(checkout, 'low', '')).pushed, false, 'past its base')
+  assert.equal(await has(checkout, { bases: ['low'] }), true, 'but on another branch')
+
+  // The same change on the remote under another id.
+  const { checkout: mine } = await workspace('h2')
+  const { checkout: theirs } = await workspace('h3')
+  await g.startWorkBranch(theirs, 'main', 'theirs', { clean: true })
+  commit(theirs, 'other.txt')
+  commit(theirs, 'same.txt')
+  await g.pushBranch(theirs, 'theirs')
+  commit(mine, 'same.txt')
+  assert.equal(await has(mine, { bases: ['main', 'gone'] }), false)
+  assert.equal(await has(mine, { bases: ['main', 'theirs'] }), true)
+  commit(mine, 'extra.txt')
+  assert.equal(await has(mine, { bases: ['theirs'] }), false, 'one commit of its own is enough')
+
+  // A merge is never matched by its changes: it may hold a resolution nobody else has.
+  const { checkout: merged } = await workspace('h4')
+  commit(merged, 'same.txt')
+  sh(['merge', '-q', '--no-ff', '-m', 'm', 'origin/low'], merged)
+  assert.equal(await has(merged, { bases: ['theirs', 'low'] }), false)
+  await assert.rejects(has(path.join(tmp, 'nowhere')))
+})
+
 test('strict status throws where the default guesses', async () => {
   await assert.rejects(g.worktreeStatus(path.join(tmp, 'nowhere'), 'main', '', { strict: true }))
   const { checkout } = await workspace('s2')

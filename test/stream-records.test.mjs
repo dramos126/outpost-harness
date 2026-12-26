@@ -1,5 +1,5 @@
 // A chat's conversation rebuilt from its own streams when its transcript is gone (launchers.md
-// `streamRecords`): chat 2a862bbc worked through seven turns on 2026-10-14 while its page said
+// `streamRecords`): a chat worked through seven turns on 2026-10-14 while its page said
 // "Nothing said yet". The stream lines here are the shapes that session's `out.jsonl` held.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -11,12 +11,12 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-stream-'))
 process.env.OUTPOST_DATA = path.join(root, 'data')
 process.env.OUTPOST_SESSIONS = path.join(root, 'sessions')
 fs.mkdirSync(process.env.OUTPOST_DATA)
-const sid = '7d91faf0-e3c2-4352-b557-a432461ec6c8'
-const dir = path.join(process.env.OUTPOST_SESSIONS, 'a1c51162')
+const sid = '11111111-2222-4333-8444-555555555555'
+const dir = path.join(process.env.OUTPOST_SESSIONS, 'aaaa1111')
 fs.mkdirSync(dir, { recursive: true })
 fs.writeFileSync(
   path.join(process.env.OUTPOST_DATA, 'structured.json'),
-  JSON.stringify({ version: 1, sessions: { a1c51162: { id: 'a1c51162', dir, unit: 'outpost-session-a1c51162', sessionId: sid, startedAt: 1 } } })
+  JSON.stringify({ version: 1, sessions: { aaaa1111: { id: 'aaaa1111', dir, unit: 'outpost-session-aaaa1111', sessionId: sid, startedAt: 1 } } })
 )
 
 const { streamRecords } = await import('../server/launchers/structured.mjs')

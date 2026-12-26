@@ -13,7 +13,7 @@
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { environmentByName } from './config.mjs'
-import { sshTarget } from './environments.mjs'
+import { sshTarget, watchHost } from './environments.mjs'
 import { scrub } from './search/index.mjs'
 import { READ_CAP, RUN_CAP, lineWindow } from './mcp/caps.mjs'
 
@@ -30,6 +30,7 @@ const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`
  * Run with the host's own key and Outpost's own known_hosts (environments.mjs `sshTarget`).
  */
 function ssh(env, command, { timeout = RUN_TIMEOUT_MS, keep = OUTPUT_CAP } = {}) {
+  const note = watchHost(env)
   return sshTarget(env).then(
     ({ args, target }) =>
       new Promise((resolve) => {
@@ -60,6 +61,7 @@ function ssh(env, command, { timeout = RUN_TIMEOUT_MS, keep = OUTPUT_CAP } = {})
         })
         child.on('close', (code) => {
           clearTimeout(timer)
+          if (!timedOut) note.ran(code, err.text())
           resolve({ code: timedOut ? -1 : code, stdout: out.text(), stderr: err.text(), cut: out.cut(), timedOut })
         })
       })

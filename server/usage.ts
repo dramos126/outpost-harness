@@ -89,7 +89,9 @@ async function planName(): Promise<string> {
   if (plan && Date.now() - plan.at < PLAN_MS) return plan.name
   let name = ''
   try {
-    const { stdout } = await run(CLAUDE_BIN, ['auth', 'status', '--json'], { timeout: 15000 })
+    // The settings are left out as in every run here (integrations-hosts.md): with an `apiKeyHelper` in
+    // them it answers for that key, with no plan. The flag is the CLI's own, so before the subcommand.
+    const { stdout } = await run(CLAUDE_BIN, ['--setting-sources', '', 'auth', 'status', '--json'], { timeout: 15000 })
     name = String(JSON.parse(stdout)?.subscriptionType || '')
   } catch {
     /* an older CLI, or no login: the heading just says "plan" */

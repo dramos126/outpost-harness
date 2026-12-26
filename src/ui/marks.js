@@ -1,8 +1,8 @@
 /**
  * The status marks: one glyph per state that differs in kind, in the status colours, in a
  * 12 px slot that is drawn empty when nothing is worth a mark so titles still line up. The
- * chat list, the routines list and the Routines tab's badge all draw from here, so a ? reads
- * the same wherever it is (ui.md *Status marks*).
+ * chat list, the routines list, the Routines tab's badge and the Builds tab all draw from
+ * here, so a ? reads the same wherever it is (ui.md *Status marks*).
  *
  * Working is the strip's spinner (`.spin`), a still dot under reduced motion; the other glyphs
  * are SVG on `currentColor`, coloured by the status class the slot carries.
@@ -20,6 +20,9 @@ export const GLYPH = {
   ),
   paused: svg('<rect x="2.5" y="2" width="2.6" height="8" rx="1" fill="currentColor"/><rect x="6.9" y="2" width="2.6" height="8" rx="1" fill="currentColor"/>'),
   check: svg('<path d="M2 6.4l2.6 2.6L10 3.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'),
+  // The Builds tab's alone: a GitHub that could not be read, and a build that finished unmerged.
+  cross: svg('<path d="M2.6 2.6l6.8 6.8M9.4 2.6L2.6 9.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'),
+  dash: svg('<path d="M2.6 6h6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>'),
 }
 
 /** The glyph a status earns, or '' for none: idle, dormant and asleep say nothing. */

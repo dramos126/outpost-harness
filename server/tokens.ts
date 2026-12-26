@@ -20,13 +20,18 @@
  */
 import { readTokens, sessionIdOf } from './scan.mjs'
 import { ONE_COMMAND_RULE, REFUSAL_LEAD } from './launchers/compound.mjs'
-import { REPLY_RULE } from './launchers/reply.mjs'
-import { allRecords } from './launchers/structured.mjs'
+import { DEFAULT_PROFILE, memoryRule } from './memory/index.mjs'
+import { MID_TURN_LEAD, allRecords } from './launchers/structured.mjs'
+import { asideLead } from './launchers/asides.mjs'
+import { WAIT_REFUSAL } from './launchers/waits.mjs'
+import { reportText } from './state/commit-report.mjs'
 import { RESTART_LEAD } from './state/retry.mjs'
 import { REMOUNT_LEAD, WORK_RULE, portsRule, setupNotice } from './workspaces/index.mjs'
 import { DEFAULT_TOOLS, MCP_INSTRUCTIONS, TOOL_GROUPS, offeredTools } from './mcp/index.mjs'
 import { HANDOFF_LEAD, freshPrompt, handoffRequest } from './handoff/index.ts'
 import { definingLead, normalise as normaliseRoutine, routineEnding } from './state/routines.mjs'
+import { largestMessage } from './state/walk-report.mjs'
+import { buildOverhead } from './state/lane-words.mjs'
 import { commandLead } from './outpost-commands.mjs'
 import { callData } from './state/triggers.mjs'
 
@@ -306,7 +311,7 @@ export function resultStats(chats: ToolTraffic[]): ResultStats[] {
 export type Piece = { name: string; bytes: number; tokens: number }
 
 export type Overhead = {
-  /** Appended to every session's system prompt (launchers.md): the one-command rule and the work rule. */
+  /** Appended to every session's system prompt (launchers.md): the person's profile (its default), the one-command rule and the work rule. */
   rules: Piece[]
   /** Appended only while a repo's setup runs (workspaces.md), measured with one repo named. */
   conditional: Piece[]
@@ -334,7 +339,7 @@ const piece = (name: string, text: string): Piece => ({ name, bytes: Buffer.byte
  * so this is the most a grant can cost, which is the number a budget wants.
  */
 export function fixedOverhead(): Overhead {
-  const rules = [piece('reply rule', REPLY_RULE), piece('one-command rule', ONE_COMMAND_RULE), piece('work rule', WORK_RULE)]
+  const rules = [piece('default profile', DEFAULT_PROFILE), piece('one-command rule', ONE_COMMAND_RULE), piece('work rule', WORK_RULE)]
   // Sent only when a trigger fires, never standing (handoff.md); budgeted so it cannot grow unseen.
   const conditional = [
     piece('setup notice', setupNotice(['repo'])),
@@ -346,6 +351,12 @@ export function fixedOverhead(): Overhead {
     // What follows a routine's prompt in its run's first message, never standing (routines.md);
     // measured at one step named like a short routine.
     piece('routine ending', routineEnding(normaliseRoutine({ id: '00000000', name: 'Website docs' })!)),
+    // A walk's whole first message, sent once per walk, to a session nobody reads (routines.md):
+    // the larger of the first walk's and the second's, with its data as full as it gets.
+    piece('walk prompt', largestMessage()),
+    // A lane run's first message, sent once per build, review or fix (lane.md, lane-review.md): the
+    // largest of them, around an empty issue, whose text is the owner's.
+    piece('build prompt', buildOverhead()),
     // The lead `/createRoutine` sends with the person's words, once, when typed (routines-tools.md).
     piece('createRoutine lead', commandLead('createRoutine')),
     // The lead `/securityAudit` sends, once, when typed (api.md); the skill it points at is read
@@ -359,12 +370,31 @@ export function fixedOverhead(): Overhead {
     // What a run started by a call is told about it, around the caller's body (routines-triggers.md);
     // measured with a body of one short field, since the body itself is the caller's and capped apart.
     piece('call data', callData('website-push', { ref: 'main' })),
+    // What hands the session the asides answered since the last message, in front of the next one
+    // (launchers.md *Asides*); measured around one short aside, the words themselves the person's
+    // and the session's.
+    piece('aside lead', asideLead([{ question: 'What is still not ready?', answer: 'The build.' }])),
+    // In front of a message the person sends while the turn runs, asking for a reply before the
+    // next call (launchers.md *A message sent mid-turn*); only with those messages.
+    piece('mid-turn lead', MID_TURN_LEAD),
+    // The reason a foreground wait is refused with, as the call's result (launchers.md *A wait in
+    // the foreground is refused*); only when one is.
+    piece('wait refusal', WAIT_REFUSAL),
+    // What a commit that breaks the repo's standard is answered with (hooks.md), only when one
+    // does; measured around one short finding, and `REPORT_MAX` caps the whole.
+    piece('commit report', reportText(['0000000'], [{ rule: 'names', findings: [{ line: 3, text: 'docs/a.md: b.md names no file' }] }])),
   ]
-  const tools = [piece('mcp instructions', MCP_INSTRUCTIONS)]
+  // With the memory tools' standing lines, as a session granted them is told at its start
+  // (integrations.md), measured with no topics: each topic's line is the person's to spend.
+  const tools = [piece('mcp instructions', `${MCP_INSTRUCTIONS}\n\n${memoryRule([])}`)]
   // `approval` is not measured: its one tool is the CLI's prompt tool, disallowed to the
   // model at launch (launchers.md), so no session is shown its description at all.
-  for (const group of Object.keys(TOOL_GROUPS).filter((g) => g !== 'approval')) tools.push(piece(`tools: ${group}`, JSON.stringify(offeredTools([group]))))
-  const alwaysGroups = [...new Set([...DEFAULT_TOOLS, 'work'])]
+  // A lane run has `lane` or `review` and never both, so the larger of the two is `tools: lane`.
+  const shown = (group: string) => JSON.stringify(offeredTools([group]))
+  for (const group of Object.keys(TOOL_GROUPS).filter((g) => !['approval', 'review'].includes(g))) tools.push(piece(`tools: ${group}`, group === 'lane' && shown('review').length > shown('lane').length ? shown('review') : shown(group)))
+  // `homeassistant:read` too: every workspace chat is granted it (workspaces `ownGroups`), and
+  // carries it once Home Assistant is set up.
+  const alwaysGroups = [...new Set([...DEFAULT_TOOLS, 'work', 'homeassistant:read'])]
   const always = [...rules, tools[0], ...tools.filter((t) => alwaysGroups.includes(t.name.replace(/^tools: /, '')))]
   const names = piece('names', offeredTools(alwaysGroups).map((t) => t.name).join('\n'))
   const floor = [...rules, tools[0], names]
