@@ -410,11 +410,16 @@ export async function startWorkBranch(dir, base, branch, { clean }) {
 /**
  * Put a checkout on a branch the remote has already, at the remote's commit: work taken up where
  * another chat left it. Refused where this mirror's own copy of the branch has commits the remote
- * does not, since moving it would drop them; git refuses one another checkout is on.
+ * does not, since moving it would drop them, and where another checkout is on it: `switch -C` takes
+ * it from under that one without a word (git 2.39), which `switch` alone would refuse.
  */
 export async function resumeBranch(dir, branch) {
   const [ours, theirs] = [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]
   if (!(await branchExists(dir, theirs))) throw new Error(`${branch} is not on the remote any more`)
+  const at = (await git(['for-each-ref', '--format=%(worktreepath)', ours], { cwd: dir })).trim()
+  // Git names a checkout by its real path; one whose folder is gone still holds the branch.
+  const real = (p) => fsp.realpath(p).catch(() => path.resolve(p))
+  if (at && (await real(at)) !== (await real(dir))) throw new Error(`${branch} is checked out in another chat (${at}) — carry on there, or delete that chat first`)
   if ((await branchExists(dir, ours)) && Number((await git(['rev-list', '--count', `${theirs}..${ours}`], { cwd: dir })).trim())) throw new Error(`${branch} has commits here that were never pushed`)
   await git(['switch', '--quiet', '--no-track', '-C', branch, theirs], { cwd: dir })
 }

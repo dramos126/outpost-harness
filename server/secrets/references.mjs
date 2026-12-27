@@ -6,6 +6,7 @@
  * Also where each name that may hold a reference is entered, for what says one cannot be read
  * (machine.mjs) or was replaced.
  */
+import { MEDIA_APPS, mediaSecret } from '../media/apps.ts'
 import { envSecretName, oldEnvSlots } from '../workspaces/catalogue.mjs'
 import { refId } from './copy.mjs'
 import { addRef, boundServer, listRefs, listSecrets, validName } from './index.mjs'
@@ -19,6 +20,7 @@ export const PLACES = Object.freeze({
   'google-client': { what: "Google's client secret", where: 'Integrations › Google' },
   'discord-webhook': { what: 'The Discord webhook', where: 'General › Notifications' },
   'ntfy-token': { what: "ntfy's access token", where: 'General › Notifications' },
+  ...Object.fromEntries(MEDIA_APPS.map(({ id, label }) => [mediaSecret(id), { what: `${label}'s API key`, where: 'Integrations › Media' }])),
 })
 
 /**

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { html as hosts, methods as hostMethods } from '../src/ui/settings/environments.js'
 import { methods as appMethods } from '../src/ui/settings/github-apps.js'
-import { html as integrations, HEALTH, HEALTH_DOT, INTEGRATIONS, methods, providersHtml } from '../src/ui/settings/integrations.js'
+import { CLOUDFLARE_TOKEN_URL, GITHUB_TOKEN_URL, html as integrations, HEALTH, HEALTH_DOT, INTEGRATIONS, methods, ownLink, providersHtml } from '../src/ui/settings/integrations.js'
 import { methods as secretMethods } from '../src/ui/settings/secrets.js'
 import { backLevel, headTitle, openedLevel } from '../src/ui/settings.js'
 
@@ -23,7 +23,7 @@ const TITLES = {
 }
 
 const sections = new Map(
-  [...(integrations + hosts + providersHtml).matchAll(/<section class="group[^"]*" id="g-([a-z]+)">\s*<h3[^>]*>(.*?)<\/h3>/gs)].map((m) => [m[1], m[2]])
+  [...(integrations + hosts + providersHtml).matchAll(/<section class="group[^"]*" id="g-([a-z]+)">\s*<div class="int-head"><h3[^>]*>(.*?)<\/h3>/gs)].map((m) => [m[1], m[2]])
 )
 
 test('the page has its nine sections', () => {
@@ -620,4 +620,81 @@ test('a Save that picked no other key leaves it in the environment it was picked
   menu('github', 'key', JSON.stringify(['/ci', 'OTHER']))
   await stored(() => submit('github'))
   assert.deepEqual(sent.at(-1).ref, { provider: 'infisical', project: 'p1', path: '/ci', key: 'OTHER' })
+})
+
+// ── the form behind Change, and the links that open a service filled in ──────────────
+
+test('what is saved folds its form to a line until Change, and Cancel puts the form back', async (t) => {
+  const { v, field, form, press } = opened(t)
+  const edit = () => form('jenkins').querySelector('.int-edit')
+  assert.equal(edit().hidden, true)
+  assert.equal(form('jenkins').querySelector('[data-int=test]').hidden, false)
+  await press(form('jenkins'), 'data-int', { int: 'edit' })
+  assert.deepEqual([edit().hidden, edit().dataset.brief], [false, 'true'])
+  await press(form('jenkins'), 'data-int', { int: 'steps' })
+  assert.deepEqual([edit().hidden, edit().dataset.brief], [false, 'false'])
+  field('jenkins', 'url').value = 'typed'
+  // A re-read of the statuses neither shuts it nor writes in it.
+  v.drawIntegrations(structuredClone(SERVER))
+  assert.deepEqual([edit().hidden, field('jenkins', 'url').value], [false, 'typed'])
+  await press(form('jenkins'), 'data-int', { int: 'cancel' })
+  assert.deepEqual([edit().hidden, field('jenkins', 'url').value], [true, 'https://jenkins.lan'])
+})
+
+test('with nothing saved the form is open with its steps, and only Claude can be tested', (t) => {
+  const { v, form } = opened(t)
+  v.setIntegrations({})
+  for (const which of FORMS) {
+    assert.equal(form(which).querySelector('[data-int=test]').hidden, which !== 'claude', which)
+    if (which === 'monarch') continue
+    const edit = form(which).querySelector('.int-edit')
+    assert.deepEqual([edit.hidden, edit.dataset.brief], [false, 'false'], which)
+    assert.equal(form(which).querySelector('[data-int=edit]').hidden, true, which)
+  }
+  // Google's sign-in goes through the client, so it waits for one.
+  assert.equal(form('google').querySelector('[data-signin=start]').disabled, true)
+})
+
+test('the first Save is tested at once, a later one is not', async (t) => {
+  const { v, form, stored } = opened(t)
+  const asked = []
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    asked.push(url)
+    return Response.json({ ok: true, login: 'me', integrations: SERVER, secrets: [] })
+  })
+  const save = async () => {
+    asked.length = 0
+    await stored(() => form('github').fire('submit', { preventDefault() {} }))
+    return asked.filter((u) => u === '/api/integrations/test').length
+  }
+  assert.equal(await save(), 0)
+  v.setIntegrations({ ...SERVER, github: { configured: false } })
+  assert.equal(await save(), 1)
+  assert.match(form('github').querySelector('.int-say').textContent, /^Connected — logged in as me/)
+  assert.equal(form('github').querySelector('.int-edit').hidden, true)
+})
+
+test('GitHub and Cloudflare open with the token’s form filled in', () => {
+  const github = new URL(GITHUB_TOKEN_URL)
+  assert.equal(github.origin + github.pathname, 'https://github.com/settings/personal-access-tokens/new')
+  assert.deepEqual(Object.fromEntries(github.searchParams), {
+    name: 'Outpost',
+    description: 'Outpost: chats read, push and open pull requests',
+    expires_in: '366',
+    contents: 'write',
+    pull_requests: 'write',
+    statuses: 'write',
+    issues: 'write',
+    actions: 'read',
+  })
+  const cloudflare = new URL(CLOUDFLARE_TOKEN_URL).searchParams
+  assert.deepEqual(JSON.parse(cloudflare.get('permissionGroupKeys')).map((p) => `${p.key}:${p.type}`), ['account_settings:read', 'argotunnel:edit', 'zone:read', 'dns:edit'])
+  assert.deepEqual([cloudflare.get('accountId'), cloudflare.get('zoneId'), cloudflare.get('name')], ['*', 'all', 'Outpost'])
+})
+
+test('a link into the person’s own server follows the address typed, and only an http one', () => {
+  assert.equal(ownLink(' https://jenkins.lan/ ', '/manage/configureSecurity/'), 'https://jenkins.lan/manage/configureSecurity/')
+  assert.equal(ownLink('http://box:8080/jenkins', '/user/{user}/security/', 'out post'), 'http://box:8080/jenkins/user/out%20post/security/')
+  assert.equal(ownLink('http://box', '/user/{user}/security/'), 'http://box/user/outpost/security/')
+  for (const bad of ['', 'jenkins.lan', 'javascript:alert(1)', 'https://']) assert.equal(ownLink(bad, '/x'), '', bad)
 })

@@ -6,8 +6,8 @@
  *
  * Configuration is `integrations` in `settings.json`: `{ github: { secret }, jenkins: { url,
  * user, secret }, homeassistant: { url, secret }, monarch: { secret, clientId }, google: {
- * clientId, clientSecret, secret }, cloudflare: { secret } }` — names of secrets, never values,
- * so the file stays exportable. Home Assistant's, Monarch's, Google's and Cloudflare's calls are
+ * clientId, clientSecret, secret }, cloudflare: { secret }, media: { <app>: { url, secret } } }`
+ * — names of secrets, never values, so the file stays exportable. Home Assistant's, Monarch's, Google's and Cloudflare's calls are
  * their own modules' (homeassistant/client.mjs, monarch/client.mjs, google/client.mjs,
  * cloudflare/client.mjs); saving them and whether their tools can work are here with the rest.
  */
@@ -20,6 +20,7 @@ import { notifyConfigured } from './notify/index.mjs'
 import { disconnectMonarch, mayWrite } from './monarch/client.mjs'
 import { disconnectGoogle, notGranted, saveGoogleClient } from './google/client.mjs'
 import { forgetCloudflare } from './cloudflare/client.mjs'
+import { MEDIA_APPS, mediaAddress, mediaHealthKey, mediaSecret } from './media/apps.ts'
 import { clearHealth, httpFailure, netCode, watch } from './integration-health.mjs'
 import { chatEditedSince, noted, notedEdit, tellApart } from './state/owner-posts.mjs'
 import { asWritten, walkFixAt } from './state/walk-fix-record.mjs'
@@ -54,6 +55,8 @@ export async function integrationsView() {
     monarch: monarchView(integrations.monarch, hints),
     google: googleView(integrations.google, hints, refs),
     cloudflare: view(integrations.cloudflare || { secret: '' }),
+    // Every app of the table, saved or not, by its id (integrations-media.md).
+    media: Object.fromEntries(MEDIA_APPS.map(({ id, label }) => [id, view({ label, url: '', secret: '', ...integrations.media[id] })])),
   }
 }
 
@@ -189,6 +192,42 @@ export async function jenkinsNotifyAllowed(offered) {
 }
 
 /**
+ * One media app, `{ app, url?, token? | ref? | clear? }`, the others left as they are
+ * (integrations-media.md). Its key goes in the store as `media-<app>`; `clear` removes the key and
+ * keeps the address, as Home Assistant's does.
+ */
+async function saveMedia(body) {
+  const app = MEDIA_APPS.find((a) => a.id === body.app)
+  if (!app) throw new Error(`A media app is one of ${MEDIA_APPS.map((a) => a.id).join(', ')}`)
+  const change = {}
+  if (body.url !== undefined) {
+    const given = String(body.url || '').trim()
+    change.url = mediaAddress(given)
+    if (given && !change.url) throw new Error(`Give ${app.label}’s address as http:// or https://, with no user name, password or ?query, like http://media.local:8080`)
+  }
+  // The address is checked first, and a picked key read before it is saved: a refusal saves nothing.
+  const name = mediaSecret(app.id)
+  const ref = body.clear ? null : body.ref
+  const token = String(body.token || '').trim()
+  if (ref) {
+    await addPickedRef(name, ref)
+    change.secret = name
+  } else if (body.clear) {
+    await removeSecret(name)
+    change.secret = ''
+  } else if (token) {
+    await addToken(name, token)
+    change.secret = name
+  }
+  // Read after the key, which takes a while to pick: another app may have been saved meanwhile.
+  const { integrations } = await readSettings()
+  const next = { url: '', secret: '', ...integrations.media[app.id], ...change }
+  await saveIntegrations({ ...integrations, media: { ...integrations.media, [app.id]: next } })
+  clearHealth(mediaHealthKey(app.id))
+  return integrationsView()
+}
+
+/**
  * Save one integration, and nothing about the other. Each section of the page is its own:
  * the token is pasted into the integration it is for, not made under Keys and tokens first
  * and then chosen from a list — two steps on two pages for one thing, which is how it was.
@@ -201,7 +240,9 @@ export async function jenkinsNotifyAllowed(offered) {
 export async function saveIntegration(which, body = {}) {
   // A provider of keys rather than a service with a token: its login is saved apart.
   if (which === 'infisical') return saveInfisical(body)
-  if (!OWN_SECRET[which]) throw new Error('An integration is github, jenkins, homeassistant, monarch, google, cloudflare or infisical')
+  // Many apps under one name, each with its own address and key.
+  if (which === 'media') return saveMedia(body)
+  if (!OWN_SECRET[which]) throw new Error('An integration is github, jenkins, homeassistant, monarch, google, cloudflare, media or infisical')
   const { integrations } = await readSettings()
   // A sign-in through Monarch's own page, not a token (integrations-monarch.md).
   if (which === 'monarch') return saveMonarch(body)

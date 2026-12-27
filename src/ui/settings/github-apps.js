@@ -9,20 +9,22 @@
 import { finishGithubApp as finishApp, removeGithubApp, saveGithubAppKey, startGithubApp, testGithubApp } from '../../api.js'
 import { escape } from './escape.js'
 
+// Written out, not through `part`: integrations.js imports this file, so it cannot be imported back.
 export const appsHtml = `
-          <div class="int-sub apps">
-            <h4>Apps</h4>
-            <p class="why">Two GitHub Apps of your own, so a run that builds or reviews acts under the app’s name and not yours. Each is private to your account, holds only what its job needs and has no webhook. Chats go on using the token above.</p>
-            <details class="howto">
-              <summary>How to set them up</summary>
-              <ol>
-                <li><b>Create on GitHub</b> opens GitHub with the app’s name and permissions filled in. Change the name there if it is taken — names are shared across all of GitHub — then press <b>Create GitHub App</b>. GitHub brings you back here.</li>
-                <li><b>Install or change repos</b>: your account, <b>Only select repositories</b>, tick the repos, <b>Install</b>.</li>
-                <li><b>Test</b> says which of Outpost’s repos it is installed on, and what it lacks.</li>
-              </ol>
-            </details>
-            <div class="app-rows"></div>
-            <div class="state apps-say" data-state="off"></div>
+          <div class="int-part apps">
+            <div class="int-what"><h4>Apps</h4><p class="why">Optional. Two GitHub Apps of your own, so a run that builds or reviews acts under the app’s name and not yours. Each is private to your account, holds only what its job needs and has no webhook. Chats go on using the token.</p></div>
+            <div class="int-does">
+              <div class="app-rows"></div>
+              <div class="state apps-say" data-state="off"></div>
+              <details class="howto">
+                <summary>How to set them up</summary>
+                <ol>
+                  <li><b>Create on GitHub</b> opens GitHub with the app’s name and permissions filled in. Change the name there if it is taken — names are shared across all of GitHub — then press <b>Create GitHub App</b>. GitHub brings you back here.</li>
+                  <li><b>Install or change repos</b>: your account, <b>Only select repositories</b>, tick the repos, <b>Install</b>.</li>
+                  <li><b>Test</b> says which of Outpost’s repos it is installed on, and what it lacks.</li>
+                </ol>
+              </details>
+            </div>
           </div>`
 
 /** Where a key is pasted: the only way one reaches a machine that did not make the app. */
@@ -41,17 +43,20 @@ export function appRow(a, test) {
   const actions = !a.made
     ? `<button class="btn sm primary" type="button" data-app-act="create">Create on GitHub</button>`
     : (a.keyHere
-        ? `<a class="btn sm ghost" href="${escape(a.installUrl)}" target="_blank" rel="noopener">Install or change repos</a><button class="btn sm" type="button" data-app-act="test">Test</button>`
-        : '') + `<button class="btn sm ghost danger" type="button" data-app-act="remove">Remove</button>`
+        ? `<a class="btn sm" href="${escape(a.installUrl)}" target="_blank" rel="noopener">Install or change repos</a><button class="btn sm" type="button" data-app-act="test">Test</button>`
+        : '')
+  const remove = `<div class="row"><button class="btn sm ghost danger" type="button" data-app-act="remove">Remove</button></div>`
   const lines = typeof test === 'string' ? [{ ok: null, text: test }] : test || []
   return (
-    `<div class="secret" data-app="${escape(a.id)}">` +
-    `<span class="who"><b>${escape(a.name)}</b><small>${escape(about)}</small></span>` +
-    `<div class="row">${actions}</div>` +
-    (!a.made ? '' : a.keyHere ? `<details class="howto app-key"><summary>Replace its key</summary>${keyBox(a)}</details>` : `<div class="howto app-key">${keyBox(a)}</div>`) +
-    `<details class="howto may"><summary>What it may do</summary>` +
+    `<div class="app-row" data-app="${escape(a.id)}">` +
+    `<div class="int-saved"><span class="who"><b>${escape(a.name)}</b><small>${escape(about)}</small></span><span class="int-acts">${actions}</span></div>` +
+    (a.made && !a.keyHere ? `<div class="howto app-key">${keyBox(a)}</div>` : '') +
+    `<details class="howto may"><summary>${a.made ? 'Permissions, key and removal' : 'What it may do'}</summary>` +
     a.may.map((p) => `<p><b>${escape(p.name)}</b>, ${p.level === 'write' ? 'read and write' : 'read-only'}: ${escape(p.why)}</p>`).join('') +
-    `<p><b>Metadata</b>, read-only: required, GitHub sets it</p></details>` +
+    `<p><b>Metadata</b>, read-only: required, GitHub sets it</p>` +
+    (a.made && a.keyHere ? `<details class="howto app-key"><summary>Replace its key</summary>${keyBox(a)}</details>` : '') +
+    (a.made ? remove : '') +
+    `</details>` +
     lines.map((l) => `<div class="state" data-state="${l.ok ? 'on' : l.ok === false ? 'err' : 'off'}">${escape(l.text)}</div>`).join('') +
     `</div>`
   )

@@ -5,9 +5,9 @@
  * and it was the only part that left no trace. Everything it decides is held in a record that
  * is deleted the moment the session recovers — so reconstructing a real episode meant the
  * session transcript, `retries.json`'s mtime, the systemd journal and a screenshot of a Discord
- * message, and even then it could not say which of two candidate causes produced the defect
- * (bugs.md, the two restart-schedule entries). This file is the answer to that: one line per
- * decision, written before the thing it describes can be undone.
+ * message, and even then it could not say which of two candidate causes produced a restart
+ * scheduled hours late. This file is the answer to that: one line per decision, written before
+ * the thing it describes can be undone.
  *
  * JSONL rather than prose because the interesting fields are structured — a published reset
  * time, which window it came from, an attempt count — and a line that has to be parsed with a

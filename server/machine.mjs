@@ -19,6 +19,7 @@ import { readSettings } from './config.mjs'
 import { listRefs, listSecrets, ProviderError, providerLogin, tokenEntry, tokenValue } from './secrets/index.mjs'
 import { LOGIN as INFISICAL_LOGIN } from './secrets/infisical.mjs'
 import { PLACES, placeOf } from './secrets/references.mjs'
+import { MEDIA_APPS, mediaSecret } from './media/apps.ts'
 import { envSecretName, listRepos } from './workspaces/catalogue.mjs'
 import { CLAUDE_BIN, claudeAuthView } from './claude-auth.mjs'
 import { runtimeReady } from './containers/index.mjs'
@@ -86,6 +87,7 @@ export async function missingOnThisMachine() {
   wants(i.homeassistant.secret, PLACES.homeassistant)
   wants(i.cloudflare.secret, PLACES.cloudflare)
   wants(i.google.clientSecret, PLACES['google-client'])
+  for (const { id } of MEDIA_APPS) wants(i.media[id]?.secret, PLACES[mediaSecret(id)])
   if (i.jenkins.notifySecret && !has(i.jenkins.notifySecret, 'token')) out.push({ what: "Jenkins's notify token — make a new one and paste it into Jenkins", where: 'Integrations › Jenkins › Build results' })
   if (i.claude.secret && !has(i.claude.secret, 'token'))
     out.push({ what: `Claude's ${i.claude.kind === 'api' ? 'API key' : 'subscription token'} — until it is entered, chats use this machine's own login if it has one`, where: 'Integrations › Claude' })

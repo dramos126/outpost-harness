@@ -9,7 +9,7 @@
  */
 import { addSecret, deleteEnvironment, forgetHostKey, saveEnvironment, testEnvironment } from '../../api.js'
 import { escape } from './escape.js'
-import { HEALTH_LINE } from './integrations.js'
+import { HEALTH_LINE, HEALTH_PILL, part } from './integrations.js'
 import { LOGO } from './logos.js'
 
 /**
@@ -46,19 +46,25 @@ const keyNameFor = (host) =>
     .replace(/^-+|-+$/g, '')}`.slice(0, 41)
 
 export const html = `
-        <section class="group" id="g-env">
-          <h3 class="int-title">${LOGO.hosts}Hosts</h3>
-          ${HEALTH_LINE}
-          <p class="lede">Other machines Outpost can reach: to copy data from before a chat starts, and to do what you allow below for chats on a repo that names the host. Make a key for a host here and put its public half in that machine's <code>~/.ssh/authorized_keys</code>. Tested, not assumed: a host is trusted the first time and refused if its identity changes, until you say otherwise.</p>
-          <div class="envs"></div>
-          <form class="env-form">
-            <h4 class="env-form-title">Add a host</h4>
-            <div class="row"><label class="sub"><span>Name</span><input class="input" name="name" placeholder="app-server" required /></label><label class="sub"><span>Address</span><input class="input mono" name="host" placeholder="192.0.2.10" required /></label><label class="sub"><span>Log in as</span><input class="input" name="user" placeholder="deploy" /></label><label class="sub"><span>Port</span><input class="input" name="port" placeholder="22" size="4" /></label><label class="sub"><span>Access key</span><select class="select" name="key"></select></label></div>
-            <textarea class="input mono" name="keyValue" rows="3" hidden placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-            <label class="sub"><span>What a chat may do here, one per line — <code>name: read /path</code> to read the files under a path, <code>name: run command</code> to run that command exactly. Nothing until a repo names this host.</span><textarea class="input mono" name="actions" rows="3" placeholder="For example:&#10;logs: read /var/log/app&#10;status: run docker ps --format '{{.Names}} {{.Status}}'"></textarea></label>
-            <div class="row"><button class="btn primary" type="submit">Add host</button><button class="btn ghost" type="button" data-env="cancel" hidden>Cancel</button></div>
-          </form>
-          <div class="state env-state" data-state="off"></div>
+        <section class="group int-page" id="g-env">
+          <div class="int-head"><h3 class="int-title">${LOGO.hosts}Hosts</h3><p class="lede">Other machines Outpost can reach: to copy data from before a chat starts, and to do what you allow for chats on a repo that names the host.</p>${HEALTH_PILL}</div>
+          ${HEALTH_LINE}${part(
+            'Your hosts',
+            'A host is trusted the first time it is tested, and refused if its identity changes until you say otherwise.',
+            `<div class="envs"></div>`
+          )}
+          <div class="int-part">
+            <div class="int-what"><h4 class="env-form-title">Add a host</h4><p class="why">Outpost makes a key for it. Put the public half in that machine's <code>~/.ssh/authorized_keys</code>, then Test.</p></div>
+            <form class="env-form int-does">
+              <div class="row"><label class="sub grow"><span>Name</span><input class="input" name="name" placeholder="app-server" required /></label><label class="sub grow"><span>Address</span><input class="input mono" name="host" placeholder="192.0.2.10" required /></label></div>
+              <div class="row"><label class="sub grow"><span>Log in as</span><input class="input" name="user" placeholder="deploy" /></label><label class="sub"><span>Port</span><input class="input" name="port" placeholder="22" size="4" /></label></div>
+              <div class="row"><label class="sub grow"><span>Access key</span><select class="select" name="key"></select></label></div>
+              <textarea class="input mono" name="keyValue" rows="3" hidden placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+              <label class="sub env-actions"><span>What a chat may do here, one per line — <code>name: read /path</code> to read the files under a path, <code>name: run command</code> to run that command exactly. Nothing until a repo names this host.</span><textarea class="input mono" name="actions" rows="3" placeholder="For example:&#10;logs: read /var/log/app&#10;status: run docker ps --format '{{.Names}} {{.Status}}'"></textarea></label>
+              <div class="row"><button class="btn primary" type="submit">Add host</button><button class="btn ghost" type="button" data-env="cancel" hidden>Cancel</button></div>
+              <div class="state env-state" data-state="off"></div>
+            </form>
+          </div>
         </section>`
 
 /**
