@@ -763,14 +763,15 @@ const TOOLS = {
       properties: {
         name: { type: 'string', description: 'The work in a few words, like "fix toast position"' },
         repo: { type: 'string', description: 'By id or name' },
+        branch: { type: 'string', description: 'Go on from this pushed branch instead' },
       },
       required: ['name'],
     },
-    async run({ name, repo = '' }, grant) {
+    async run({ name, repo = '', branch = '' }, grant) {
       if (!work.startWork) return 'Starting work is not available on this server.'
-      const r = await work.startWork(grant.workspaceId, { name, repo })
+      const r = await work.startWork(grant.workspaceId, { name, repo, branch })
       return r.branches
-        .map((b) => `${b.repo}: on ${b.branch}, ${b.fromLatest ? `from the latest ${b.base}` : `carrying your uncommitted changes (${b.base} is merged in when it is pushed)`}`)
+        .map((b) => `${b.repo}: on ${b.branch}, ${b.continued ? 'as it was pushed' : b.fromLatest ? `from the latest ${b.base}` : `carrying your uncommitted changes (${b.base} is merged in when it is pushed)`}`)
         .join('\n')
     },
   },

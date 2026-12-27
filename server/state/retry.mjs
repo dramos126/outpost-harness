@@ -139,7 +139,7 @@ function persist() {
  * won.
  *
  * Which window Outpost picks as "soonest future reset" and which window actually gated the turn
- * are the two things both open schedule bugs turn on, and nothing but the whole list, as it read
+ * are the two things a wrong schedule turns on, and nothing but the whole list, as it read
  * at the moment of the decision, can separate them afterwards. Kept small deliberately — this is
  * the diagnostic, not a copy of the payload — and it carries no token, no plan name and no
  * account detail, because it is written to a file that outlives the episode.
@@ -160,27 +160,32 @@ function usageSnapshot(usage) {
 }
 
 /**
- * When the plan's current window resets, in epoch ms — 0 if this machine cannot say — and the
- * payload that answer came out of, for the log.
+ * When the plan's current window resets, in epoch ms, whether that is only a guess, and the
+ * payload the answer came out of, for the log.
  *
  * Read off the same `/api/usage` answer the dashboard's readout draws, which is cached — so
  * asking here is nearly always free, and the snapshot rides along for nothing. The
  * *soonest* future reset wins rather than the active limit's: whichever window turns first is
  * the one that lets a session move again, and being early costs a refused send while being late
  * costs an idle hour.
+ *
+ * It is a guess (and `at` is not to be used) when the reading is stale, or its active window has
+ * no reset ahead: a window that has turned since the reading has none, so the soonest one left is
+ * some other window's — the weekly one, days away, for a chat the five-hour limit stopped.
  */
 async function planReset() {
   try {
     const usage = await readUsage()
     const seen = usageSnapshot(usage)
-    if (!usage?.ok) return { at: 0, usage: seen }
+    if (!usage?.ok) return { at: 0, guess: true, usage: seen }
     const now = Date.now()
-    const times = (usage.limits || [])
-      .map((l) => (l?.resetsAt ? Date.parse(l.resetsAt) : NaN))
-      .filter((t) => Number.isFinite(t) && t > now)
-    return { at: times.length ? Math.min(...times) : 0, usage: seen }
+    const ahead = (usage.limits || [])
+      .map((l) => ({ at: l?.resetsAt ? Date.parse(l.resetsAt) : NaN, active: Boolean(l?.active) }))
+      .filter((l) => Number.isFinite(l.at) && l.at > now)
+    const guess = Boolean(usage.stale) || !ahead.some((l) => l.active)
+    return { at: ahead.length ? Math.min(...ahead.map((l) => l.at)) : 0, guess, usage: seen }
   } catch (err) {
-    return { at: 0, usage: { ok: false, error: String(err?.message || err) } }
+    return { at: 0, guess: true, usage: { ok: false, error: String(err?.message || err) } }
   }
 }
 
@@ -193,9 +198,9 @@ async function planReset() {
  */
 async function scheduleFor(kind) {
   if (kind === 'rate_limit') {
-    const { at, usage } = await planReset()
-    if (at) return { at: at + RESET_MARGIN_MS, why: 'when the plan limit resets', blind: false, usage }
-    return { at: Date.now() + RATE_LIMIT_BLIND_MS, why: 'a guess — no reset time is published to this machine', blind: true, usage }
+    const { at, guess, usage } = await planReset()
+    if (!guess) return { at: at + RESET_MARGIN_MS, why: 'when the plan limit resets', blind: false, usage }
+    return { at: Date.now() + RATE_LIMIT_BLIND_MS, why: 'a guess — no current reset time is known on this machine', blind: true, usage }
   }
   return { at: Date.now() + OUTAGE_MS, why: 'the API should have recovered by then', blind: false, usage: null }
 }
@@ -205,7 +210,7 @@ async function scheduleFor(kind) {
  *
  * Rarer now that usage is read off the chats' streams rather than an endpoint that answered 429
  * at exactly the moment a session had been rate limited — but a machine whose streams hold no
- * reading yet still schedules blind, and a schedule computed once would keep a half-hour guess
+ * current reading still schedules blind, and a schedule computed once would keep a half-hour guess
  * for the rest of the episode even after another chat's turn published the real answer.
  *
  * Free when it matters: `readUsage` caches, so this is a map lookup on most ticks, and it only
@@ -213,8 +218,8 @@ async function scheduleFor(kind) {
  */
 async function refineSchedule(rec) {
   if (!rec.blind || rec.kind !== 'rate_limit') return false
-  const { at, usage } = await planReset()
-  if (!at) return false
+  const { at, guess, usage } = await planReset()
+  if (guess) return false
   const was = rec.nextAt
   rec.nextAt = at + RESET_MARGIN_MS
   rec.why = 'when the plan limit resets'
@@ -321,7 +326,7 @@ function newRecord(sessionId, failure) {
     attempts: 0,
     nextAt: 0,
     why: '',
-    // True while `nextAt` is a guess rather than a published reset time — see `refineSchedule`.
+    // True while `nextAt` is a guess rather than a current reading's reset time — see `refineSchedule`.
     blind: false,
     exhausted: false,
     lastAttemptAt: 0,
@@ -414,7 +419,7 @@ async function attempt(sessionId, hook, rec, { manual = false } = {}) {
     kind: hook.failure?.kind || '',
     // The stall this send answers. A send is the moment `nextAt` goes back to 0, so without the
     // failure's own stamp beside it there is nothing in the log to measure the wait against —
-    // which is the exact question both open schedule bugs ask.
+    // which is the exact question a restart that came early or late raises.
     stallAt: hook.failure?.at || 0,
     waitedMs: hook.failure?.at ? Date.now() - hook.failure.at : 0,
   })

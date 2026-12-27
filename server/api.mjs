@@ -8,6 +8,7 @@ import { identityFor } from './workspaces/git.mjs'
 import { agingStatus, agingView, configureAging, readAgingLog, tick as agingTick } from './state/aging.mjs'
 import { hostAddress, testEnvironment } from './environments.mjs'
 import { clearAllHealth, clearHealth, hostKey, hostsStatus, outageOf, statusOf } from './integration-health.mjs'
+import { mediaHealthKey } from './media/apps.ts'
 import { saveIntegrations } from './config.mjs'
 import { generateNotifyToken, githubRepoOf, infisicalView, integrationsView, jenkinsListCheck, jenkinsListRefusal, jenkinsNotifyAllowed, keepProviderLogin, listJenkinsJobs, remoteFor, saveIntegration, testGithub, testJenkins } from './integrations.mjs'
 import { beginGithubApp, finishGithubApp, removeGithubApp, setGithubAppKey, testGithubApp } from './github-apps.mjs'
@@ -120,6 +121,7 @@ async function secretChanged(name) {
     return i?.secret === name || i?.clientSecret === name
   })
   if (name === INFISICAL_LOGIN) named.push('infisical')
+  named.push(...Object.entries(integrations.media).filter(([, m]) => m.secret === name).map(([app]) => mediaHealthKey(app)))
   clearHealth(...named, ...environments.filter((e) => e.key === name).map((e) => hostKey(e.name)))
 }
 
@@ -1392,12 +1394,12 @@ async function route(req, res, next) {
         }
         if (body?.settings) {
           // An export from before ntfy says nothing of it, which is not a wish to turn it off,
-          // and one from before the GitHub Apps or Infisical nothing of those.
+          // and one from before the GitHub Apps, Infisical or the media apps nothing of those.
           const { notify, integrations } = body.settings
           const mine = await readSettings()
           const said = notify && Object.hasOwn(notify, 'ntfy')
           const next = said ? body.settings : { ...body.settings, notify: { ...notify, ntfy: mine.notify.ntfy } }
-          const unsaid = Object.fromEntries(['githubApps', 'infisical'].filter((k) => !integrations?.[k]).map((k) => [k, mine.integrations[k]]))
+          const unsaid = Object.fromEntries(['githubApps', 'infisical', 'media'].filter((k) => !integrations?.[k]).map((k) => [k, mine.integrations[k]]))
           await writeSettings({ ...next, integrations: { ...integrations, ...unsaid } })
         }
         // An export from before routines carries `schedules`, converted as the migration does.
@@ -1693,9 +1695,9 @@ async function route(req, res, next) {
           return send(res, 400, { ok: false, error: String(err?.message || err) })
         }
       }
-      // The old whole-object shape never carried Claude's sign-in, Home Assistant, Monarch, Google, Cloudflare or Infisical: keep what is saved.
+      // The old whole-object shape never carried Claude's sign-in, Home Assistant, Monarch, Google, Cloudflare, the media apps or Infisical: keep what is saved.
       const saved = (await readSettings()).integrations
-      await saveIntegrations({ ...body, claude: saved.claude, homeassistant: body?.homeassistant ?? saved.homeassistant, monarch: saved.monarch, google: saved.google, cloudflare: saved.cloudflare, githubApps: saved.githubApps, infisical: saved.infisical })
+      await saveIntegrations({ ...body, claude: saved.claude, homeassistant: body?.homeassistant ?? saved.homeassistant, monarch: saved.monarch, google: saved.google, cloudflare: saved.cloudflare, githubApps: saved.githubApps, infisical: saved.infisical, media: saved.media })
       clearHealth('github', 'jenkins', 'homeassistant')
       return send(res, 200, { ok: true, integrations: await allIntegrations() })
     }

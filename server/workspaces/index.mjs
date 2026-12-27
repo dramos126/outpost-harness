@@ -1535,13 +1535,16 @@ export async function pushWorkspaceRepo(id, repoId) {
  *
  * The name goes through the repo's branch template — `outpost/{slug}` unless the repo says
  * otherwise — and a name already taken gets a number, as a chat's did.
+ *
+ * With `branch`, no new one: the checkout goes on from that pushed branch (`continueWork`).
  */
-export async function startWork(id, { name = '', repo = '' } = {}) {
+export async function startWork(id, { name = '', repo = '', branch: pushed = '' } = {}) {
   await load()
   const m = manifests.get(id)
   if (!m) throw new Error('No such workspace')
   const title = String(name || '').trim()
   if (!title) throw new Error('Name the work: a few words, like "fix toast position"')
+  if (String(pushed || '').trim()) return continueWork(m, oneEntry(m, repo), String(pushed).trim(), title)
   const wanted = String(repo || '').trim().toLowerCase()
   const entries = wanted ? m.repos.filter((r) => r.id === wanted || r.name.toLowerCase() === wanted) : m.repos
   if (!entries.length) throw new Error(wanted ? `No repo "${repo}" in this chat` : 'This chat has no repo to start work in')
@@ -1568,6 +1571,38 @@ export async function startWork(id, { name = '', repo = '' } = {}) {
   }
   await write(m)
   return { ok: true, branches: out }
+}
+
+/**
+ * Take up a branch another chat pushed, so what is committed next lands on its open pull request
+ * instead of a second one. Only a branch named as the repo's work branches are: a push goes to
+ * the entry's branch, so one named freely would let a session push to `develop` or a release.
+ */
+async function continueWork(m, entry, branch, title) {
+  const recipe = await repoById(entry.id)
+  const prefix = (recipe?.branchTemplate || 'outpost/{slug}').split('{')[0]
+  if (!prefix || !branch.startsWith(prefix) || branch === entry.base || !(await validBranchName(branch))) throw new Error(`"${branch}" is not a work branch of ${entry.name}${prefix ? `: those start with ${prefix}` : ''}`)
+  const status = await worktreeStatus(entry.path, entry.base, entry.branch)
+  if (!status.clean) throw new Error(`${status.changed} uncommitted change${status.changed === 1 ? '' : 's'} in ${entry.name} — commit them first`)
+  const remote = await remoteFor(recipe || { url: entry.url })
+  try {
+    await fetchBranch(entry.path, branch, remote)
+  } catch (err) {
+    if (!(await remoteHasBranch(entry.path, branch, remote).catch(() => true))) throw new Error(`${entry.name} has no branch "${branch}" on its remote`)
+    throw err
+  }
+  await fetchBranch(entry.path, entry.base, remote)
+  // Commits made on no branch get one first: moved off them, nothing would name them.
+  if (status.ahead) await ensureWorkBranch(m, entry, logger(m.id))
+  await resumeBranch(entry.path, branch)
+  const filled = await fillCheckout(entry.path, remote)
+  if (entry.branch && entry.branch !== branch) entry.earlier = [...(entry.earlier || []), entry.branch]
+  entry.branch = branch
+  entry.work = title
+  statusCache.delete(entry.path)
+  await logger(m.id)(`Work continued in ${entry.name}: ${branch}${filled ? `; ${filled}` : ''}`)
+  await write(m)
+  return { ok: true, branches: [{ repo: entry.name, branch, base: entry.base, continued: true, filled }] }
 }
 
 /** A git address, rather than a catalogue name: an scp-style `user@host:path`, or a URL. */

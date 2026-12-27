@@ -15,6 +15,7 @@ import path from 'node:path'
 import { CONFIG_DIR } from './workspaces/catalogue.mjs'
 import { normaliseCustom } from './workspaces/push-steps.mjs'
 import { ntfyAddress, validTopic } from './notify/ntfy.mjs'
+import { MEDIA_APPS, mediaAddress, mediaSecret } from './media/apps.ts'
 
 const FILE = path.join(CONFIG_DIR, 'settings.json')
 const VERSION = 1
@@ -153,7 +154,7 @@ const empty = () => ({
   // Null until somebody saves one: the page keeps the choice it cached in its own browser
   // rather than being repainted to the default by a server that was never told.
   appearance: null,
-  integrations: { github: { secret: '' }, jenkins: { url: '', user: '', secret: '', notifySecret: '', checkoutCredential: '' }, claude: { secret: '', kind: '' }, homeassistant: { url: '', secret: '' }, monarch: { secret: '', clientId: '', clientScope: '', scope: '' }, google: { clientId: '', clientSecret: '', secret: '', scope: '', account: '', workspace: false }, cloudflare: { secret: '' }, githubApps: {}, infisical: { url: '', environment: 'prod', clientId: '' } },
+  integrations: { github: { secret: '' }, jenkins: { url: '', user: '', secret: '', notifySecret: '', checkoutCredential: '' }, claude: { secret: '', kind: '' }, homeassistant: { url: '', secret: '' }, monarch: { secret: '', clientId: '', clientScope: '', scope: '' }, google: { clientId: '', clientSecret: '', secret: '', scope: '', account: '', workspace: false }, cloudflare: { secret: '' }, githubApps: {}, infisical: { url: '', environment: 'prod', clientId: '' }, media: {} },
   git: { name: '', email: '' },
   push: { mode: 'main' },
   lane: { build: { ...LANE_BUILD }, review: { ...LANE_REVIEW }, ciWaitMinutes: CI_WAIT_MINUTES, stackMax: STACK_MAX, maxRuns: MAX_RUNS, maxPercent: { ...MAX_PERCENT } },
@@ -192,7 +193,21 @@ function normaliseIntegrations(raw) {
     // Where a secret's `ref` is read (secrets/infisical.mjs): the address, the environment's slug and
     // the machine identity's client id. Its client secret is in the store.
     infisical: { url: str(raw?.infisical?.url).replace(/\/+$/, ''), environment: str(raw?.infisical?.environment) || 'prod', clientId: str(raw?.infisical?.clientId) },
+    // The media apps' addresses and keys (integrations-media.md).
+    media: normaliseMedia(raw?.media),
   }
+}
+
+/** `{ url, secret }` for each app of the table that has either; any other app is dropped. */
+function normaliseMedia(raw) {
+  const out = {}
+  for (const { id } of MEDIA_APPS) {
+    const url = mediaAddress(raw?.[id]?.url)
+    // The app's own name in the store or none: any other would send that key to this address.
+    const secret = str(raw?.[id]?.secret) === mediaSecret(id) ? mediaSecret(id) : ''
+    if (url || secret) out[id] = { url, secret }
+  }
+  return out
 }
 
 /** A record is kept only with an app id and a slug, which links are built from. */
